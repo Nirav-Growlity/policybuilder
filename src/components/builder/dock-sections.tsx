@@ -4,7 +4,6 @@ import * as React from "react";
 import { getPolicyProfile } from "@/lib/constants";
 import { useBuilder } from "@/lib/store";
 import { useToast } from "@/components/ui/toast";
-import { preparePolicyForDocxExport } from "@/lib/docx/export-assets";
 import { generateAndApplyAICover } from "@/components/builder/ai-cover-workflow";
 import { policyCraftExportContext, policyCraftScopeKey, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
 
@@ -31,12 +30,12 @@ export function usePolicyDownload() {
         }
       }
       if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== capturedScopeKey) throw new Error("The workspace changed during export. Please retry.");
-      const exportPolicy = kind === "docx" ? await preparePolicyForDocxExport(policyForExport, capturedScope) : policyForExport;
-      if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== capturedScopeKey) throw new Error("The workspace changed during export. Please retry.");
+      // Cover and logo assets go up as IDs; the server resolves them (resolveCoverAssets).
+      // Inlining them here as base64 pushed large AI covers past the host's request-body limit (413).
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ policy: exportPolicy, includeAuthorSignature, authorSignatureDate, ...policyCraftExportContext(capturedScope) }),
+        body: JSON.stringify({ policy: policyForExport, includeAuthorSignature, authorSignatureDate, ...policyCraftExportContext(capturedScope) }),
         cache: "no-store",
       });
       if (!res.ok) throw new Error("Export failed");
