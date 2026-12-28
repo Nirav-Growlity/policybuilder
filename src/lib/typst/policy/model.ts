@@ -11,6 +11,7 @@ import { buildDocumentRenderModel, getRunningHeaderBrand, type AuthorApprovalRen
 import { typesetProse } from "../../hyphenation";
 import { listMarkerText } from "../../list-formatting";
 import { pageBorderContentInsetMm, pageFooterVerticalShiftMm, pageHeaderLogoTopMm, pageHeaderMarginMm, pageMarginMm } from "../../page-geometry";
+import { fitRunningLogo, prepareRunningLogo } from "../../running-logo";
 import { formatQuantitativeTargetSentence, groupQuantitativeTargets } from "../../quantitative";
 import type { CoverTextElement, ListMarkerStyle, Policy, RichTextBlock, ThemeBackground } from "../../types";
 import type { ManualAsset } from "../compile";
@@ -47,8 +48,12 @@ export type TypstCoverText = {
   outline: boolean;
 };
 
-/** A logo, or the company name set in the same box (runningLogoFit). */
-type Brand = { kind: "logo"; image: string; widthMm: number; heightMm: number } | { kind: "name"; text: string; widthMm: number };
+/**
+ * A logo, or the company name set in the same box (runningLogoFit). A logo is
+ * drawn at fitWidthMm x fitHeightMm (its contained size, lib/running-logo.ts)
+ * against the edge of that box.
+ */
+type Brand = { kind: "logo"; image: string; widthMm: number; heightMm: number; fitWidthMm: number; fitHeightMm: number } | { kind: "name"; text: string; widthMm: number };
 
 export type PolicyTypstModel = {
   meta: { title: string; author: string };
@@ -297,10 +302,15 @@ export async function preparePolicyTypstRender(policy: Policy, authorApproval?: 
   // Page geometry mirrors lib/pdf/print-document.tsx.
   const logoFit = runningLogoFit(theme.logoScale);
   const brandSource = getRunningHeaderBrand(policy.company);
-  const logo = brandSource.kind === "logo" ? await addImage("logo", await loadImage(brandSource.source), 800) : null;
-  const brand: Brand = logo
-    ? { kind: "logo", image: logo, widthMm: logoFit.widthMm, heightMm: logoFit.heightMm }
-    : { kind: "name", text: brandSource.kind === "name" ? brandSource.text : policy.company.name || "[Company Name]", widthMm: logoFit.widthMm };
+  const logoSource = brandSource.kind === "logo" ? await loadImage(brandSource.source) : null;
+  // The running header and the standard cover both draw the logo cropped to its artwork.
+  const prepared = logoSource ? await prepareRunningLogo(logoSource) : null;
+  const logo = await addImage("logo", prepared, 800);
+  const name: Brand = { kind: "name", text: brandSource.kind === "name" ? brandSource.text : policy.company.name || "[Company Name]", widthMm: logoFit.widthMm };
+  const logoDrawn = prepared ? fitRunningLogo(prepared, logoFit) : null;
+  const brand: Brand = logo && logoDrawn
+    ? { kind: "logo", image: logo, widthMm: logoFit.widthMm, heightMm: logoFit.heightMm, fitWidthMm: logoDrawn.widthMm, fitHeightMm: logoDrawn.heightMm }
+    : name;
   const marginXMm = pageMarginMm(theme.pageBorder);
   const marginTopMm = logo ? pageHeaderMarginMm(theme.pageBorder, logoFit.heightMm) : marginXMm;
   const insetMm = pageBorderContentInsetMm(theme.pageBorder);
@@ -373,7 +383,8 @@ export async function preparePolicyTypstRender(policy: Policy, authorApproval?: 
         background: theme.background,
         border: { enabled: theme.pageBorder.enabled, widthPt: theme.pageBorder.widthPt, insetMm: theme.pageBorder.insetMm, color: theme.pageBorder.color || theme.colors.primary, scope: theme.pageBorder.scope },
       },
-      header: { brand, position: policy.logoPosition || theme.defaults.logoPosition, logoTopMm: pageHeaderLogoTopMm(theme.pageBorder), insetMm },
+      // The header lines up with the text margin; the footer sits inside the page border.
+      header: { brand, position: policy.logoPosition || theme.defaults.logoPosition, logoTopMm: pageHeaderLogoTopMm(theme.pageBorder), insetMm: marginXMm },
       footer: {
         documentNumber: model.footer.documentNumber,
         reviewDate: model.footer.reviewDate,

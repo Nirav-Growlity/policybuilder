@@ -14,7 +14,7 @@ import { Composing, StreamField, StreamingItems, StreamingProse } from "@/compon
 import type { TextReveal } from "@/lib/ai/text-reveal";
 import { parseRequestedCount, type AIEdit } from "@/lib/ai/prompts";
 import { EDIT_DONE } from "@/lib/ai/policy-edit";
-import { getQuantitativeYearOptions, normalizeQuantitativeTarget, REPORTING_FREQUENCY, syncQuantitativeAreas, TARGET_PERIOD, validateQuantitativeTarget } from "@/lib/quantitative";
+import { alignTargetYears, getQuantitativeYearOptions, getTargetYearMismatches, includeCurrentYear, isCompleteQuantitativeYear, normalizeQuantitativeTarget, REPORTING_FREQUENCY, syncQuantitativeAreas, syncTargetYear, TARGET_PERIOD, validateQuantitativeTarget } from "@/lib/quantitative";
 import { Plus, Trash2, TriangleAlert } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useToast } from "@/components/ui/toast";
@@ -48,7 +48,7 @@ function TargetTableHead() {
 }
 
 /** Rows the AI is still writing. The description types in, then each year and the basis settle in once known. */
-function StreamingTargetRows({ reveal, yearOptions }: { reveal: TextReveal; yearOptions: { baseline: string[]; deadline: string[] } }) {
+function StreamingTargetRows({ reveal, reportingPeriod }: { reveal: TextReveal; reportingPeriod: "FY" | "CY" }) {
   const cell = (value: string, known: boolean) => known ? <span key={value} className={ui.cellValue}>{value}</span> : <span className={ui.cellPending} aria-hidden="true" />;
   return (
     <StreamingItems
@@ -66,8 +66,8 @@ function StreamingTargetRows({ reveal, yearOptions }: { reveal: TextReveal; year
           <tr key={`streaming-${index}`} className={ui.tableRow} aria-busy={writing || undefined}>
             <td><StreamField text={text} writing={writing && !baseline && !deadline && !basis} className={`${ui.cellText} ${ui.streamCell}`} /></td>
             <td>{cell(basis, basisKnown)}</td>
-            <td>{annual ? <span className={ui.cellEmpty}>—</span> : cell(baseline, yearOptions.baseline.includes(baseline))}</td>
-            <td>{annual ? <span className={ui.cellEmpty}>—</span> : cell(deadline, yearOptions.deadline.includes(deadline))}</td>
+            <td>{annual ? <span className={ui.cellEmpty}>—</span> : cell(baseline, isCompleteQuantitativeYear(baseline, reportingPeriod))}</td>
+            <td>{annual ? <span className={ui.cellEmpty}>—</span> : cell(deadline, isCompleteQuantitativeYear(deadline, reportingPeriod))}</td>
             <td><div className={`${ui.rowActions} ${ui.streamSpacer}`} aria-hidden="true" inert><AIActionButton label="AI edit" variant="ghost" onGenerate={() => undefined} /><span className={ui.iconButton}><Trash2 size={15} /></span></div></td>
           </tr>
         );
@@ -191,7 +191,24 @@ export function StepQuantitative() {
   const updateCell = (qi: number, ti: number, field: "target" | "baseline" | "deadline", value: string) => {
     updatePolicy((p) => ({
       quantitative: p.quantitative.map((q, i) => i === qi
-        ? { ...q, targets: q.targets.map((t, j) => j === ti ? { ...t, [field]: value } : t) }
+        ? {
+            ...q,
+            targets: q.targets.map((t, j) => {
+              if (j !== ti) return t;
+              // Moving a year also moves the same year written in the description.
+              return field === "target"
+                ? { ...t, target: value }
+                : { ...t, [field]: value, target: syncTargetYear(t.target, field, t[field], value) };
+            }),
+          }
+        : q),
+    }));
+  };
+
+  const applySelectedYears = (qi: number, ti: number) => {
+    updatePolicy((p) => ({
+      quantitative: p.quantitative.map((q, i) => i === qi
+        ? { ...q, targets: q.targets.map((t, j) => j === ti ? { ...t, target: alignTargetYears(t) } : t) }
         : q),
     }));
   };
@@ -296,20 +313,32 @@ export function StepQuantitative() {
                   <td>{refineStream
                     ? <StreamingProse reveal={refineStream} label={`${q.area} target ${ti + 1}`} className={`${ui.cellText} ${ui.streamCell}`} fallback={<span className={ui.dimmed}>{target.target}</span>} />
                     : <AutosizeTextarea value={target.target} onChange={(e) => updateCell(qi, ti, "target", e.target.value)} placeholder="e.g. Reduce specific energy consumption by 15%" aria-label={`${q.area} target ${ti + 1}`} className={`${ui.inline} ${ui.cellText}`} />}
-                    {validateQuantitativeTarget(target).length > 0 && (
-                      <div className={ui.cellIssues}>
-                        {validateQuantitativeTarget(target).map((issue) => <p key={issue} className={ui.warning}><TriangleAlert size={13} aria-hidden="true" />{issue}</p>)}
-                      </div>
-                    )}
+                    {(() => {
+                      const issues = validateQuantitativeTarget(target);
+                      const mismatch = getTargetYearMismatches(target);
+                      if (!issues.length && !mismatch.baseline && !mismatch.deadline) return null;
+                      const written = mismatch.baseline && mismatch.deadline ? "baseline and deadline years" : mismatch.baseline ? "baseline year" : "deadline year";
+                      return (
+                        <div className={ui.cellIssues}>
+                          {issues.map((issue) => <p key={issue} className={ui.warning}><TriangleAlert size={13} aria-hidden="true" />{issue}</p>)}
+                          {(mismatch.baseline || mismatch.deadline) && (
+                            <>
+                              <p className={ui.warning}><TriangleAlert size={13} aria-hidden="true" />The description&apos;s {written} {mismatch.baseline && mismatch.deadline ? "differ from the selected years" : "differs from the selected year"}.</p>
+                              <div><Button variant="ghost" size="sm" onClick={() => applySelectedYears(qi, ti)}>Use selected years</Button></div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td><SelectMenu size="compact" value={target.reportingFrequency || TARGET_PERIOD} onValueChange={(value) => updateReportingFrequency(qi, ti, value as typeof REPORTING_FREQUENCY | typeof TARGET_PERIOD)} options={[{ value: TARGET_PERIOD, label: "Target period" }, { value: REPORTING_FREQUENCY, label: "Annually" }]} aria-label="Reporting target" className={ui.cellSelect} /></td>
-                  <td>{target.reportingFrequency === REPORTING_FREQUENCY ? <span className={ui.cellEmpty}>—</span> : <SelectMenu size="compact" value={target.baseline} onValueChange={(value) => updateCell(qi, ti, "baseline", value)} options={yearOptions.baseline.map((year) => ({ value: year, label: year }))} placeholder="Year" searchable={false} aria-label="Baseline year" className={ui.cellSelect} />}</td>
-                  <td>{target.reportingFrequency === REPORTING_FREQUENCY ? <span className={ui.cellEmpty}>—</span> : <SelectMenu size="compact" value={target.deadline} onValueChange={(value) => updateCell(qi, ti, "deadline", value)} options={yearOptions.deadline.map((year) => ({ value: year, label: year }))} placeholder="Year" searchable={false} aria-label="Deadline" className={ui.cellSelect} />}</td>
+                  <td>{target.reportingFrequency === REPORTING_FREQUENCY ? <span className={ui.cellEmpty}>—</span> : <SelectMenu size="compact" value={target.baseline} onValueChange={(value) => updateCell(qi, ti, "baseline", value)} options={includeCurrentYear(yearOptions.baseline, target.baseline).map((year) => ({ value: year, label: year }))} placeholder="Year" searchable={false} aria-label="Baseline year" className={ui.cellSelect} />}</td>
+                  <td>{target.reportingFrequency === REPORTING_FREQUENCY ? <span className={ui.cellEmpty}>—</span> : <SelectMenu size="compact" value={target.deadline} onValueChange={(value) => updateCell(qi, ti, "deadline", value)} options={includeCurrentYear(yearOptions.deadline, target.deadline).map((year) => ({ value: year, label: year }))} placeholder="Year" searchable={false} aria-label="Deadline" className={ui.cellSelect} />}</td>
                   <td><div className={ui.rowActions}><AIActionButton label="AI Write" variant="ghost" loading={Boolean(refineStream)} onGenerate={(prompt) => refineTarget(qi, ti, prompt)} onStop={() => streams.stop(`target-${qi}-${ti}`)} hasContent={Boolean(target.target.trim())} subject="target" onEdit={(action, instruction) => refineTarget(qi, ti, undefined, { action, instruction })} /><button type="button" onClick={() => removeRow(qi, ti)} className={ui.iconButton} data-tone="danger" aria-label="Remove row"><Trash2 size={15} /></button></div></td>
                 </tr>
                 );
               })}
-              {areaStream ? <StreamingTargetRows reveal={areaStream} yearOptions={yearOptions} /> : null}
+              {areaStream ? <StreamingTargetRows reveal={areaStream} reportingPeriod={reportingPeriod} /> : null}
               </tbody>
             </table>
           </div>
@@ -328,7 +357,7 @@ export function StepQuantitative() {
           <div className={ui.tableWrap}>
             <table className={ui.table}>
               <TargetTableHead />
-              <tbody><StreamingTargetRows reveal={streams.reveal("topic")!} yearOptions={yearOptions} /></tbody>
+              <tbody><StreamingTargetRows reveal={streams.reveal("topic")!} reportingPeriod={reportingPeriod} /></tbody>
             </table>
           </div>
         </Panel>

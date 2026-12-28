@@ -3,13 +3,14 @@ import { parseRequestedCount, type AIContext } from "@/lib/ai/prompts";
 import { buildTemplateContext } from "@/lib/ai/template-context";
 import { buildImportedPolicyContext } from "@/lib/ai/imported-policy-context";
 import { blockFormatNote, editPromptBody, editSourceText, isEditableTextType, parseBlockFormat, parseEdit, textSectionName } from "@/lib/ai/policy-edit";
-import { getQuantitativeYearOptions, normalizeQuantitativeTarget, REPORTING_FREQUENCY, TARGET_PERIOD } from "@/lib/quantitative";
+import { getQuantitativeYearOptions, REPORTING_FREQUENCY, TARGET_PERIOD } from "@/lib/quantitative";
+import { finalizeModelOutput } from "@/lib/ai/finalize-output";
+import { REVIEW_EDIT_RULE, focusTopicGuidance, qualitativeToneRule, reviewPromptInstruction, sdgPromptRule } from "@/lib/ai/prompt-rules";
 import { getPolicyProfile, POLICY_PROFILES } from "@/lib/constants";
 import { getCompanyClassificationContext } from "@/lib/company-classification";
 import {
   ClaudeKeyMissingError,
   ClaudeRefusalError,
-  cleanJsonText,
   createClaudeText,
   hasClaudeKey,
   streamClaudeText,
@@ -101,7 +102,7 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
       return {
         system: SYSTEM,
         context: CONTEXT,
-        user: `Edit the ${textSectionName(ctx.type)} section of a ${profile.label} of ${company}.\n\n${editPromptBody(ctx.edit, "section text", current)}\nReturn JSON: {"text": "..."}`,
+        user: `Edit the ${textSectionName(ctx.type)} section of a ${profile.label} of ${company}.\n\n${editPromptBody(ctx.edit, "section text", current)}${ctx.type === "review" ? `\n${REVIEW_EDIT_RULE}` : ""}\nReturn JSON: {"text": "..."}`,
       };
     }
     if (ctx.type === "qualitative") {
@@ -109,7 +110,7 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
       return {
         system: SYSTEM,
         context: CONTEXT,
-        user: `Edit one qualitative objective for "${area}" in a ${profile.label} of ${company}.\n\n${editPromptBody(ctx.edit, "objective", current)}\nReturn JSON with exactly one objective: {"objectives": ["..."]}`,
+        user: `Edit one qualitative objective for "${area}" in a ${profile.label} of ${company}.\n\n${editPromptBody(ctx.edit, "objective", current)}${qualitativeToneRule(ctx.edit)}${ctx.edit.action === "grammar" ? "" : focusTopicGuidance(p.policyType, area, "qualitative")}\nReturn JSON with exactly one objective: {"objectives": ["..."]}`,
       };
     }
     if (ctx.type === "quantitative-refine") {
@@ -149,7 +150,7 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
       return {
         system: SYSTEM,
         context: CONTEXT,
-        user: `Write qualitative objectives for "${area}" in a ${profile.label} of ${company}.${existingStr}${customStr}\nIf no count is specified in the user directive, generate 3 new objectives. Return JSON: {"objectives": ["...", "..."]}`,
+        user: `Write qualitative objectives for "${area}" in a ${profile.label} of ${company}.${qualitativeToneRule()}${focusTopicGuidance(p.policyType, area, "qualitative")}${existingStr}${customStr}\nIf no count is specified in the user directive, generate 3 new objectives. Return JSON: {"objectives": ["...", "..."]}`,
       };
     }
     case "quantitative": {
@@ -157,7 +158,7 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
       return {
         system: SYSTEM,
         context: CONTEXT,
-        user: `Write quantitative targets for "${area}" in a ${profile.label} of ${company}. ${quantitativeRules}${existingStr}${customStr}\nIf no count is specified in the user directive, generate 3 new targets. Return JSON: {"targets": [${targetShape}]}`,
+        user: `Write quantitative targets for "${area}" in a ${profile.label} of ${company}. ${quantitativeRules}${focusTopicGuidance(p.policyType, area, "quantitative")}${existingStr}${customStr}\nIf no count is specified in the user directive, generate 3 new targets. Return JSON: {"targets": [${targetShape}]}`,
       };
     }
     case "quantitative-topic": {
@@ -165,7 +166,7 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
       return {
         system: SYSTEM,
         context: CONTEXT,
-        user: `Write 3 quantitative targets for the user-defined topic "${area}" in a ${profile.label} of ${company}. ${quantitativeRules}${customStr}\nReturn JSON: {"targets": [${targetShape}]}`,
+        user: `Write 3 quantitative targets for the user-defined topic "${area}" in a ${profile.label} of ${company}. ${quantitativeRules}${focusTopicGuidance(p.policyType, area, "quantitative")}${customStr}\nReturn JSON: {"targets": [${targetShape}]}`,
       };
     }
     case "quantitative-refine": {
@@ -176,12 +177,14 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
         user: `Refine this single quantitative target for "${area}" in a ${profile.label} of ${company}: ${JSON.stringify(ctx.existingContent)}. Preserve the user's intent while making it specific and measurable. ${quantitativeRules}${customStr}\nReturn JSON: {"targets": [${targetShape}]}`,
       };
     }
-    case "sdg":
+    case "sdg": {
+      const sdgRule = sdgPromptRule(p.policyType);
       return {
         system: SYSTEM,
         context: CONTEXT,
-        user: `For a ${profile.label} of ${company} in ${industry}, which UN SDG numbers are relevant?${existingStr}${customStr}\nReturn JSON: {"sdgs": [1,3,8]}`,
+        user: `For a ${profile.label} of ${company} in ${industry}, which UN SDG numbers are relevant?${sdgRule.rule}${existingStr}${customStr}\nReturn JSON: {"sdgs": ${sdgRule.example}}`,
       };
+    }
     case "responsibilities":
       return {
         system: SYSTEM,
@@ -198,7 +201,7 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
       return {
         system: SYSTEM,
         context: CONTEXT,
-        user: `Write a Review Mechanism & Continuous Improvement section for a ${profile.label} of ${company}. Name the responsible reviewer designation(s) explicitly (for example, Sustainability Manager, EHS Manager, Compliance Officer, or Executive Committee); do not refer only to a department or function. ${reviewerDesignations.length ? `Use these configured reviewer designation(s): ${reviewerDesignations.join(", ")}.` : "If no designation is configured, propose at least one suitable named designation."} State review frequency, triggers, approval, feedback, and communication.${existingStr}${customStr}\nReturn JSON: {"text": "..."}`,
+        user: `${reviewPromptInstruction(`a ${profile.label} of ${company}`, reviewerDesignations)}${existingStr}${customStr}\nReturn JSON: {"text": "..."}`,
       };
     case "definitions":
       return {
@@ -288,22 +291,6 @@ const POLICY_MAX_TOKENS = 6_000;
 function toClaudeRequest(ctx: AIContext): ClaudeRequest {
   const { system, context, user } = buildPrompt(ctx);
   return { system, cachedContext: context, user, maxTokens: POLICY_MAX_TOKENS, effort: "low" };
-}
-
-/** Turns the model's raw JSON text into the response the builder expects. */
-function finalizeModelOutput(text: string, ctx: AIContext) {
-  const clean = cleanJsonText(text);
-  try {
-    const parsed = JSON.parse(clean);
-    if (Array.isArray(parsed.targets)) {
-      parsed.targets = parsed.targets.map((target: Record<string, unknown>) =>
-        normalizeQuantitativeTarget(target, ctx.policy.company.reportingPeriod || "FY")
-      );
-    }
-    return { ...parsed, source: "claude" };
-  } catch {
-    return { text: clean, source: "claude" };
-  }
 }
 
 type StreamEvent = { delta: string } | { done: true; result: unknown } | { error: string };

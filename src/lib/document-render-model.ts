@@ -6,6 +6,7 @@ import { getActiveCoverComposition, getActiveCoverVariant, removeLegacyThemeGrad
 import { groupQuantitativeTargets } from "./quantitative";
 import { visibleQualitativeEntries, visibleQuantitativeAreas } from "./focus-area-catalog";
 import { resolveRevisionHistory } from "./revision-history";
+import { reviewMechanismText } from "./review-dates";
 import { resolvePolicyListFormatting } from "./list-formatting";
 import { collapseSpaces, typesetProse } from "./hyphenation";
 
@@ -291,7 +292,7 @@ function getSectionContent(policy: Policy, section: PolicySection): DocumentSect
     };
     case "responsibilities": return { type: "responsibilities", entries: policy.responsibilities };
     case "monitoring": return { type: "narrative", text: policy.monitoring };
-    case "review": return { type: "narrative", text: policy.reviewMechanism };
+    case "review": return { type: "narrative", text: reviewMechanismText(policy) };
     case "revision": return {
       type: "revision",
       entries: resolveRevisionHistory(policy.revisionHistory, policy.company.effectiveDate, policy.company.lastReviewDate, policy.company.reviewFrequency),

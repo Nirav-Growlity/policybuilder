@@ -1,5 +1,5 @@
 import type { Policy, PolicyType } from "./types";
-import { REVISION_HISTORY_DEFAULT, getPolicyProfile } from "./constants";
+import { REVISION_HISTORY_DEFAULT, getPolicyProfile, getStartingFocusAreas } from "./constants";
 import { DEFAULT_DOCUMENT_THEME_ID } from "./document-themes";
 import { normalizePolicyStructure } from "./sections";
 
@@ -37,7 +37,7 @@ export const initialPolicy = (policyType: PolicyType = "environmental"): Policy 
     },
     standards: [],
     declaration: { preface: "", declaration: "", scope: "" },
-    focusAreas: [...profile.focusAreas],
+    focusAreas: getStartingFocusAreas(profile),
     focusAreaSelection: { mode: "profile-default" },
     qualitative: {},
     quantitative: [],

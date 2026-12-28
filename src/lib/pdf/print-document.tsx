@@ -3,12 +3,13 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server.browser";
-import { chromium, type BrowserContext } from "playwright-core";
-import { PDFDocument, PDFDict, PDFName, rgb } from "pdf-lib";
+import { chromium, type BrowserContext, type Page } from "playwright-core";
+import { PDFDocument, PDFArray, PDFDict, PDFName, PDFRef, rgb } from "pdf-lib";
 import { PolicyCoverPreview, PolicyPreview } from "@/components/policy/policy-preview";
 import { getPolicyDocumentTheme, runningLogoFit } from "@/lib/document-themes";
 import { buildDocumentRenderModel, getRunningHeaderBrand, type AuthorApprovalRenderData } from "@/lib/document-render-model";
 import { A4, pageBorderAppliesToPage, pageBorderContentInsetMm, pageFooterVerticalShiftMm, pageHeaderLogoTopMm, pageHeaderMarginMm, pageMarginMm } from "@/lib/page-geometry";
+import { decodeLogoDataUrl, fitRunningLogo, prepareRunningLogo } from "@/lib/running-logo";
 import type { Policy, PageBorder, ThemeBackground } from "@/lib/types";
 
 let pdfRenderQueue: Promise<void> = Promise.resolve();
@@ -62,7 +63,12 @@ async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorAppr
     }
   }
   const customCoverPng = customCoverData ? `data:image/png;base64,${Buffer.from(customCoverData).toString("base64")}` : undefined;
-  const markup = await inlinePublicAssets(renderToStaticMarkup(<PolicyPreview policy={policy} customCoverPng={customCoverPng} authorApproval={authorApproval} />));
+  // Blank margins are cropped so a left logo starts at the text margin, on the
+  // standard cover and in the running header alike.
+  const logoSource = brand.kind === "logo" ? decodeLogoDataUrl(brand.source) : null;
+  const preparedLogo = logoSource ? await prepareRunningLogo(logoSource) : null;
+  const preparedLogoUrl = preparedLogo ? `data:${preparedLogo.mime};base64,${preparedLogo.content.toString("base64")}` : undefined;
+  const markup = await inlinePublicAssets(renderToStaticMarkup(<PolicyPreview policy={policy} customCoverPng={customCoverPng} coverLogo={preparedLogoUrl} authorApproval={authorApproval} />));
   const { context } = await createPdfContextWithTimeout();
   try {
     const page = await withTimeout(
@@ -80,30 +86,83 @@ async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorAppr
       });
       const escape = (s: string) => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
       const logoPosition = policy.logoPosition || theme.defaults.logoPosition;
-      const logo = brand.kind === "logo" && /^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,/i.test(brand.source)
-        ? `<img src="${brand.source}" style="display:block;width:auto;height:auto;max-width:${logoFit.widthMm}mm;max-height:${logoFit.heightMm}mm;object-fit:contain;" alt=""/>`
+      // Drawn at its contained size, against the edge of its box.
+      const logoSize = preparedLogo ? fitRunningLogo(preparedLogo, logoFit) : null;
+      const logo = preparedLogo && logoSize
+        ? `<img src="${preparedLogoUrl}" style="display:block;width:${logoSize.widthMm}mm;height:${logoSize.heightMm}mm;" alt=""/>`
         : brand.kind === "name" ? `<span>${escape(brand.text)}</span>` : "";
       const headerInset = pageBorderContentInsetMm(theme.pageBorder);
       const logoTop = pageHeaderLogoTopMm(theme.pageBorder);
       const logoCenter = logoTop + (hasLogo ? logoHeight / 2 : 2);
-      const headerStyle = `box-sizing:border-box;font-family:Arial;font-size:8px;color:${theme.colors.muted};width:calc(100% - ${headerInset * 2}mm);height:${topMargin}mm;margin:0 ${headerInset}mm;position:relative;display:block;overflow:visible;`;
+      // The header lines up with the text, not with the border the footer sits inside.
+      const headerStyle = `box-sizing:border-box;font-family:Arial;font-size:8px;color:${theme.colors.muted};width:calc(100% - ${horizontalMargin * 2}mm);height:${topMargin}mm;margin:0 ${horizontalMargin}mm;position:relative;display:block;overflow:visible;`;
       const footerHeight = theme.pageBorder.enabled ? Math.max(10, headerInset - 2) : 10;
       const footerShift = pageFooterVerticalShiftMm(theme.pageBorder);
       const footerFontFamily = `'${model.typography.fontFamily.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
       const footerStyle = `box-sizing:border-box;font-family:${footerFontFamily};font-size:10px;font-weight:500;color:${theme.colors.ink};border-top:1px solid ${theme.colors.line};padding-top:2mm;width:calc(100% - ${headerInset * 2}mm);height:${footerHeight}mm;margin:0 ${headerInset}mm;display:grid;grid-template-columns:1fr 1.5fr 1fr;align-items:center;gap:8mm;position:relative;transform:translateY(-${footerShift}mm);`;
       const brandPosition = logoPosition === "right" ? "right:0;" : logoPosition === "center" ? "left:50%;" : "left:0;";
-      const brandMarkup = `<span style="position:absolute;top:${logoCenter}mm;width:${logoFit.widthMm}mm;height:${logoFit.heightMm}mm;display:flex;align-items:center;justify-content:center;transform:${logoPosition === "center" ? "translate(-50%,-50%)" : "translateY(-50%)"};${brandPosition}">${logo}</span>`;
+      const brandJustify = logoPosition === "right" ? "flex-end" : logoPosition === "center" ? "center" : "flex-start";
+      const brandMarkup = `<span style="position:absolute;top:${logoCenter}mm;width:${logoFit.widthMm}mm;height:${logoFit.heightMm}mm;display:flex;align-items:center;justify-content:${brandJustify};text-align:${logoPosition};transform:${logoPosition === "center" ? "translate(-50%,-50%)" : "translateY(-50%)"};${brandPosition}">${logo}</span>`;
       const reviewInfo = model.footer.reviewDate;
-      const output = await page.pdf({ format: "A4", printBackground: true, preferCSSPageSize: true, displayHeaderFooter: true,
+      const printOptions = { format: "A4", printBackground: true, preferCSSPageSize: true, displayHeaderFooter: true,
         headerTemplate: `<div style="${headerStyle}">${brandMarkup}</div>`,
         footerTemplate: `<div style="${footerStyle}"><span><b>Document No.</b> ${escape(model.footer.documentNumber)}</span><span style="text-align:center;"><b>Next Review</b> ${escape(reviewInfo)}</span><span style="text-align:right;"><b>Page</b> <span class="pageNumber"></span> / <span class="totalPages"></span></span></div>`,
         margin: { top: `${topMargin}mm`, right: `${horizontalMargin}mm`, bottom: `${horizontalMargin}mm`, left: `${horizontalMargin}mm` },
-      });
+      } as const;
+      let output = await page.pdf(printOptions);
       if (!output.length || output.subarray(0, 5).toString() !== "%PDF-") throw new Error("Invalid PDF output");
+      // The contents page cannot know its pages until the document is laid out:
+      // print once, read where each section landed, fill the (fixed-width) slots, print again.
+      if (await fillContentsPageNumbers(page, output)) {
+        output = await page.pdf(printOptions);
+        if (!output.length || output.subarray(0, 5).toString() !== "%PDF-") throw new Error("Invalid PDF output");
+      }
       return finalizePdf(output, theme.background, policy.company.companyLogo ? topMargin : 0, customCoverData, theme.pageBorder, theme.colors.primary);
     })(), PDF_RENDER_TIMEOUT_MS, () => { void closePdfContext(context); }, "PDF rendering timed out");
   } finally {
     await closePdfContext(context);
+  }
+}
+
+/**
+ * The 1-based page each in-document link target (`<a href="#id">`) landed on.
+ * Chromium writes every target as a named destination in the catalog, whose
+ * first element is the page object.
+ */
+export async function readSectionPages(bytes: Uint8Array, ids: readonly string[]): Promise<Map<string, number>> {
+  const pdf = await PDFDocument.load(bytes, { updateMetadata: false });
+  const dests = pdf.catalog.lookupMaybe(PDFName.of("Dests"), PDFDict);
+  const pageByRef = new Map(pdf.getPages().map((page, index) => [page.ref.tag, index + 1]));
+  const pages = new Map<string, number>();
+  if (!dests) return pages;
+  for (const id of ids) {
+    let destination = dests.lookup(PDFName.of(id));
+    if (destination instanceof PDFDict) destination = destination.lookup(PDFName.of("D"));
+    const target = destination instanceof PDFArray ? destination.get(0) : undefined;
+    const number = target instanceof PDFRef ? pageByRef.get(target.tag) : undefined;
+    if (number) pages.set(id, number);
+  }
+  return pages;
+}
+
+/**
+ * Writes each contents entry's page into its slot, from a PDF of the page as it
+ * is now. False when there is no contents page or a page could not be read, so
+ * the document is printed once with the slots empty rather than failing.
+ */
+async function fillContentsPageNumbers(page: Page, printed: Uint8Array): Promise<boolean> {
+  try {
+    const ids = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>("[data-toc-page]"), slot => slot.dataset.tocPage!));
+    if (!ids.length) return false;
+    const pages = await readSectionPages(printed, ids);
+    if (pages.size !== new Set(ids).size) return false;
+    await page.evaluate(entries => {
+      for (const [id, number] of entries) document.querySelectorAll<HTMLElement>("[data-toc-page]").forEach(slot => { if (slot.dataset.tocPage === id) slot.textContent = String(number); });
+    }, [...pages]);
+    return true;
+  } catch (error) {
+    console.warn("Contents page numbers could not be read; printing without them.", error instanceof Error ? error.message : String(error));
+    return false;
   }
 }
 
@@ -348,6 +407,8 @@ export function createPrintDocument(markup: string, policy: Policy, topMargin = 
     [data-collection="professional"] .professional-cover-frame { min-height:0; }
     [data-collection="professional"] .professional-meta { break-inside:avoid; flex-shrink:0; }
     .policy-toc { break-after:page; }
+    /* A fixed-width slot, so filling in the page number between the two prints cannot reflow the entry. */
+    [data-collection="professional"] .professional-toc .toc-page { display:block; flex:0 0 8mm; margin-left:auto; text-align:right; font-size:inherit; font-variant-numeric:tabular-nums; }
     .policy-running-header { display:none; }
     .policy-main { padding:0; }
     [data-collection="professional"] .policy-acknowledgement { width:100%; max-width:none; margin:0!important; padding:27pt 0 0!important; border:0!important; outline:0!important; box-shadow:none!important; background:transparent!important; }

@@ -1,4 +1,4 @@
-import { INDUSTRY_SUBSECTORS, LEGACY_INDUSTRY_SUBSECTORS, getPolicyProfile } from "./constants";
+import { INDUSTRY_SUBSECTORS, LEGACY_INDUSTRY_SUBSECTORS, getPolicyProfile, getStartingFocusAreas } from "./constants";
 import { getIndustryGroup, getSubsectorOptions } from "./company-classification";
 import type { FocusAreaSelectionItem, Policy, PolicyType } from "./types";
 
@@ -256,18 +256,177 @@ export function withFocusAreaCatalogSelection(
 
 export function initializeFocusAreaCatalogFromDefaults(policy: Policy): Policy {
   if (policy.focusAreaSelection?.mode !== "profile-default") return policy;
-  const defaults = getPolicyProfile(policy.policyType).focusAreas;
+  const profile = getPolicyProfile(policy.policyType);
+  const topics = profile.additionalTopics ?? [];
+  // Saved drafts hold the list from before the extra topics existed; new policies hold the list with them.
+  const isOldDefault = sameFocusAreaList(policy.focusAreas, profile.focusAreas);
+  const isNewDefault = topics.length > 0 && sameFocusAreaList(policy.focusAreas, getStartingFocusAreas(profile));
   const hasAuthoredAreaContent = Object.values(policy.qualitative).some((items) => items.some((item) => item.trim()))
     || policy.quantitative.some((area) => area.targets.some((target) => target.target.trim()));
-  if (!sameFocusAreaList(policy.focusAreas, defaults) || hasAuthoredAreaContent) {
+  if (!(isOldDefault || isNewDefault) || hasAuthoredAreaContent) {
     return { ...policy, focusAreaSelection: { mode: "custom" } };
   }
   const catalog = getCompanyFocusAreaCatalog(policy.company, policy.policyType);
   if (!catalog) return policy;
   return {
     ...policy,
-    ...withFocusAreaCatalogSelection(catalog, catalog.areas.map((area) => area.id), []),
+    // The extra topics are not catalog areas, so they carry over as selected, editable areas.
+    ...withFocusAreaCatalogSelection(catalog, catalog.areas.map((area) => area.id), isNewDefault ? topics : []),
   };
+}
+
+/** The label with case, spacing and apostrophe style ignored: how topic names are matched. */
+export function focusTopicKey(label: string): string {
+  return normalizeSubSector(label).replace(/[\u2018\u2019\u02bc`\u00b4]/g, "'");
+}
+
+/** The policy type's extra topics that none of the given areas (selected or not) already carries. */
+export function missingAdditionalTopics(policyType: PolicyType, areaLabels: readonly string[]): string[] {
+  const present = new Set(areaLabels.map(focusTopicKey));
+  return (getPolicyProfile(policyType).additionalTopics ?? []).filter((topic) => !present.has(focusTopicKey(topic)));
+}
+
+/** Whether the catalog the policy would show is the one it has applied. */
+export function isFocusCatalogApplied(policy: Policy): boolean {
+  const catalog = policyFocusAreaCatalog(policy);
+  const selection = policy.focusAreaSelection;
+  const applied = selection?.mode === "catalog" ? getFocusAreaCatalogByKey(selection.catalogKey) : null;
+  return Boolean(catalog && applied?.key === catalog.key);
+}
+
+/** The editable (non-catalog) areas, as the focus step lists them. */
+export function editableFocusAreaItems(policy: Policy, catalogIsApplied: boolean): FocusAreaSelectionItem[] {
+  const selection = policy.focusAreaSelection;
+  if (selection?.mode === "custom" && selection.focusAreaItems) return selection.focusAreaItems;
+  if (selection?.mode === "catalog" && catalogIsApplied) {
+    return selection.focusAreaItems ?? selection.manualAreas.map((label, index) => ({
+      id: `manual-${index}`,
+      label,
+      selected: true,
+    }));
+  }
+  return policy.focusAreas.map((label, index) => ({ id: `profile-${index}`, label, selected: true }));
+}
+
+export function withEditableFocusAreaItems(policy: Policy, items: FocusAreaSelectionItem[]): Pick<Policy, "focusAreas" | "focusAreaSelection"> {
+  if (policy.focusAreaSelection?.mode === "catalog") {
+    const catalog = getFocusAreaCatalogByKey(policy.focusAreaSelection.catalogKey);
+    if (catalog) {
+      return withFocusAreaCatalogSelection(
+        catalog,
+        policy.focusAreaSelection.selectedFixedAreaIds,
+        items.filter((item) => item.selected).map((item) => item.label),
+        items,
+        policy.focusAreaSelection.fixedAreaLabelOverrides,
+      );
+    }
+  }
+  return {
+    focusAreas: items.filter((item) => item.selected).map((item) => item.label.trim()).filter(Boolean),
+    focusAreaSelection: { mode: "custom" as const, focusAreaItems: items },
+  };
+}
+
+export function newFocusAreaItem(label: string): FocusAreaSelectionItem {
+  return {
+    id: `focus-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    label,
+    selected: true,
+  };
+}
+
+/**
+ * Moves an area's objectives and targets to its new label. Objectives are looked up by exact label, so
+ * a change of case alone ("water" to "Water") has to move them too, or they would drop out of the document.
+ * Stored labels are trimmed, so the content is too: a space typed at the end must not detach it.
+ */
+export function renameAreaContent(policy: Policy, previousLabel: string, nextValue: string): Partial<Policy> {
+  const previousKey = normalizeSubSector(previousLabel);
+  const nextLabel = nextValue.trim();
+  if (!previousKey || previousLabel.trim() === nextLabel) return {};
+
+  const matchingQualitativeKeys = Object.keys(policy.qualitative).filter((area) => normalizeSubSector(area) === previousKey);
+  let qualitative = policy.qualitative;
+  if (matchingQualitativeKeys.length > 0) {
+    qualitative = { ...policy.qualitative };
+    const movedObjectives = matchingQualitativeKeys.flatMap((area) => qualitative[area] || []);
+    for (const area of matchingQualitativeKeys) delete qualitative[area];
+    qualitative[nextLabel] = [...(qualitative[nextLabel] || []), ...movedObjectives];
+  }
+
+  const quantitative = policy.quantitative.map((area) =>
+    normalizeSubSector(area.area) === previousKey ? { ...area, area: nextLabel } : area,
+  );
+  return {
+    ...(matchingQualitativeKeys.length > 0 ? { qualitative } : {}),
+    ...(quantitative.some((area, index) => area !== policy.quantitative[index]) ? { quantitative } : {}),
+  };
+}
+
+/**
+ * A spell-checked area name. The checker may add a full stop or break a name over lines; neither belongs
+ * in a label, and a name it left alone comes back exactly as it was typed.
+ */
+export function cleanCorrectedLabel(original: string, corrected: string): string {
+  const source = original.trim();
+  let label = corrected.replace(/\s+/g, " ").trim();
+  if (!/[.。]$/.test(source)) label = label.replace(/[.。]+$/, "").trim();
+  return !label || label === source ? original : label;
+}
+
+export interface FocusAreaSpellingResult {
+  patch: Partial<Policy>;
+  /** Areas renamed. */
+  changed: number;
+  /** Corrections left out because the area was edited meanwhile or the new name is already an area. */
+  skipped: number;
+}
+
+/**
+ * Applies a spelling check to the editable areas against the policy as it is now, all renames in one patch.
+ * `checked` is what was sent, one area per line, and `corrected` what came back for the same lines.
+ */
+export function applyFocusAreaSpelling(
+  policy: Policy,
+  checked: readonly { id: string; label: string }[],
+  corrected: readonly string[],
+): FocusAreaSpellingResult {
+  const catalogIsApplied = isFocusCatalogApplied(policy);
+  const items = editableFocusAreaItems(policy, catalogIsApplied);
+  const catalog = catalogIsApplied ? policyFocusAreaCatalog(policy) : null;
+  const overrides = policy.focusAreaSelection?.mode === "catalog" ? policy.focusAreaSelection.fixedAreaLabelOverrides ?? {} : {};
+  // A name that a fixed area already has would be merged into it, so it counts as taken.
+  const fixedKeys = (catalog?.areas ?? []).flatMap((area) => [area.label, overrides[area.id]]).filter((label): label is string => Boolean(label)).map(normalizeSubSector);
+
+  const labels = new Map(items.map((item) => [item.id, item.label]));
+  let working = policy;
+  let accumulated: Partial<Policy> = {};
+  let changed = 0;
+  let skipped = 0;
+  checked.forEach((entry, index) => {
+    const next = (corrected[index] ?? "").trim();
+    const current = labels.get(entry.id);
+    if (!next || next === entry.label) return;
+    if (current !== entry.label) { skipped += 1; return; }
+    const nextKey = normalizeSubSector(next);
+    const taken = fixedKeys.includes(nextKey)
+      || [...labels].some(([id, label]) => id !== entry.id && normalizeSubSector(label) === nextKey);
+    if (taken) { skipped += 1; return; }
+    const patch = renameAreaContent(working, entry.label, next);
+    working = { ...working, ...patch };
+    accumulated = { ...accumulated, ...patch };
+    labels.set(entry.id, next);
+    changed += 1;
+  });
+  if (changed === 0) return { patch: {}, changed, skipped };
+
+  const nextItems = items.map((item) => {
+    const label = labels.get(item.id)!;
+    if (label === item.label) return item;
+    // As with a hand edit, a renamed default stops being the profile's own entry.
+    return { ...item, label, ...(/^profile-\d+$/.test(item.id) ? { id: newFocusAreaItem(label).id } : {}) };
+  });
+  return { patch: { ...withEditableFocusAreaItems(policy, nextItems), ...accumulated }, changed, skipped };
 }
 
 export function getInactiveFixedFocusAreaLabels(policy: Policy): Set<string> {

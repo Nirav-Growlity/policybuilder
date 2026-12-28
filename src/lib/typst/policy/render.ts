@@ -88,12 +88,33 @@ function coverOutline(typst: NodeCompiler, model: PolicyTypstModel, assets: Manu
  * The policy PDF laid out by Typst with a warm compiler, shared across
  * requests. `lib/pdf/generate.tsx` picks the engine and caches finished PDFs.
  */
-export async function renderPolicyTypstPdf(policy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<Buffer> {
+export function renderPolicyTypstPdf(policy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<Buffer> {
+  return withLaidOutPolicy(policy, authorApproval, (typst, document) => mapHyphenGlyphs(Buffer.from(typst.pdf(document))));
+}
+
+/** A policy's laid-out pages: the page each contents target (section id, "acknowledgement") is on. */
+export type PolicyTypstPages = { anchors: Record<string, number> };
+
+/**
+ * Where Typst puts each section, for the Word contents page: the policy PDF
+ * has no outline to parse, so the template publishes <policy-anchor-pages>.
+ */
+export function queryPolicyTypstPages(policy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<PolicyTypstPages> {
+  return withLaidOutPolicy(policy, authorApproval, (typst, document) => {
+    const anchors = typst.query(document, { selector: "<policy-anchor-pages>", field: "value" }) as Array<Array<[string, number]>> | undefined;
+    if (!anchors?.[0]) throw new Error("The policy layout reported no page numbers.");
+    return { anchors: Object.fromEntries(anchors[0]) };
+  });
+}
+
+type LaidOutDocument = ReturnType<typeof compileTypstDocument>;
+
+async function withLaidOutPolicy<T>(policy: Policy, authorApproval: AuthorApprovalRenderData | undefined, read: (typst: NodeCompiler, document: LaidOutDocument) => T): Promise<T> {
   const { model, assets } = await preparePolicyTypstRender(policy, authorApproval);
   const typst = getCompiler();
   try {
     if (model.cover.kind === "composition") model.cover.outline = coverOutline(typst, model, assets);
-    return mapHyphenGlyphs(Buffer.from(typst.pdf(compileTypstDocument(typst, getTemplate(), model, assets, workspace))));
+    return read(typst, compileTypstDocument(typst, getTemplate(), model, assets, workspace));
   } finally {
     // The author's signature only lives for this render.
     typst.resetShadow();

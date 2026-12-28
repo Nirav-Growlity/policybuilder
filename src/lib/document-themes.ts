@@ -67,13 +67,15 @@ export function logoScaleFactor(value?: LogoScale): number {
   return logoScalePercent(value) / 100;
 }
 
+/** The running-header logo box: 46 x 12 mm at 100%, scaled by the size slider (96 px per inch). */
 export function runningLogoFit(value?: LogoScale) {
   const factor = logoScaleFactor(value);
+  const widthMm = 46 * factor, heightMm = 12 * factor;
   return {
-    widthMm: 28 * factor,
-    heightMm: 8 * factor,
-    widthPx: Math.round(106 * factor),
-    heightPx: Math.round(30 * factor),
+    widthMm,
+    heightMm,
+    widthPx: Math.round(widthMm * 96 / 25.4),
+    heightPx: Math.round(heightMm * 96 / 25.4),
   };
 }
 

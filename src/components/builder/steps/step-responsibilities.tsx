@@ -21,6 +21,7 @@ import type { RevisionEntry } from "@/lib/types";
 import { resolveRevisionHistory, scheduleAnchorAfter, suggestMinorRevisionNumber } from "@/lib/revision-history";
 import { SignatureMaker } from "@/components/builder/signature-maker";
 import { AutosizeTextarea, StepRoot, WritingField, authoring as ui, itemEnter } from "./authoring-ui";
+import { ReviewDateFields } from "./review-date-fields";
 
 export function StepResponsibilities() {
   const { policy, updatePolicy } = useBuilder();
@@ -271,6 +272,9 @@ export function StepResponsibilities() {
           onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => updatePolicy(() => ({ reviewMechanism: e.target.value }))}
           placeholder="Describe how and when this policy is reviewed, who owns the review, and how changes are communicated..."
         />
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <ReviewDateFields hint="Set the effective date in the document header first." />
+        </div>
       </Panel>}
 
       {getSection(policy, "revision")?.enabled && (

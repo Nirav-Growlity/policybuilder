@@ -44,7 +44,9 @@ export const outputFileTracingIncludes: NextConfig["outputFileTracingIncludes"] 
   "/api/export/pdf": policyPdfEngine === "typst"
     ? ["./lib/typst/policy/**/*", "./public/fonts/word/**/*", "./public/fonts/typst/**/*"]
     : ["./public/fonts/*", "./node_modules/playwright-core/browsers.json", "./node_modules/@sparticuz/chromium/bin/**/*"],
-  "/api/export/docx": ["./public/fonts/word/**/*"],
+  // The Word contents page numbers come from a Typst layout of the policy
+  // (lib/typst/policy), so this route ships the engine's template and fonts too.
+  "/api/export/docx": ["./lib/typst/policy/**/*", "./public/fonts/word/**/*", "./public/fonts/typst/**/*"],
   "/api/pdf-worker": ["./node_modules/pdfjs-dist/build/pdf.worker.min.mjs"],
   // The SOP manual engine reads its Typst template and TTF fonts from disk;
   // the Word download lays the manual out once for its page numbers.
@@ -68,7 +70,7 @@ export const outputFileTracingExcludes: NextConfig["outputFileTracingExcludes"] 
   "/api/export/pdf": policyPdfEngine === "typst"
     ? [...CHROMIUM, ...BROWSER_FONTS, PRINT_SDG_ICONS]
     : [TYPST_COMPILER, "./lib/typst/**/*", "./public/fonts/word/**/*", TYPST_POLICY_FONTS, PRINT_SDG_ICONS],
-  "/api/export/docx": [TYPST_POLICY_FONTS, ...BROWSER_FONTS, ...BROWSER_ONLY_PUBLIC],
+  "/api/export/docx": [...BROWSER_FONTS, ...BROWSER_ONLY_PUBLIC],
   "/api/documents/manuals/*/pdf": sopManualExcludes,
   "/api/documents/manuals/*/preview": sopManualExcludes,
   "/api/documents/manuals/*/docx": sopManualExcludes,

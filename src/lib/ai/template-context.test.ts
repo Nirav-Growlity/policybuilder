@@ -81,3 +81,21 @@ test("area-based requests select the most relevant example and stay within the c
   });
 });
 
+
+test("SDG references for an environmental policy leave out goals the suggestion may not make", () => {
+  const seedDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "policy-context-sdg-"));
+  try {
+    for (const [index, policyType] of ["environmental", "ethics"].entries()) {
+      fs.writeFileSync(path.join(seedDirectory, `${index}.json`), JSON.stringify({
+        name: `${policyType} SDG TEMPLATE`,
+        policy: { policyType, sdgs: [6, 8, 13, 16] },
+      }));
+    }
+    const environmental = buildTemplateContext({ policyType: "environmental", requestType: "sdg", seedDirectory });
+    assert.match(environmental, /"sdgs":\[6,13\]/);
+    assert.doesNotMatch(environmental, /\b(8|16)\b/);
+    assert.match(buildTemplateContext({ policyType: "ethics", requestType: "sdg", seedDirectory }), /"sdgs":\[6,8,13,16\]/);
+  } finally {
+    fs.rmSync(seedDirectory, { recursive: true, force: true });
+  }
+});

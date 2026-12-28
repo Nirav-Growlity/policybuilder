@@ -28,7 +28,8 @@ const previewEntranceStyles = `
   }
 `;
 
-export function PolicyPreview({ policy, customCoverPng, authorApproval, assetScope }: { policy: Policy; customCoverPng?: string; authorApproval?: AuthorApprovalRenderData; assetScope?: PolicyCraftWorkspaceScope | null }) {
+/** `coverLogo` replaces the standard cover's logo with a prepared copy (the PDF export crops its blank margins). */
+export function PolicyPreview({ policy, customCoverPng, coverLogo, authorApproval, assetScope }: { policy: Policy; customCoverPng?: string; coverLogo?: string; authorApproval?: AuthorApprovalRenderData; assetScope?: PolicyCraftWorkspaceScope | null }) {
   const model = buildDocumentRenderModel(policy, authorApproval);
   const { theme, typography } = model;
   const style = previewDocumentStyle(theme, typography);
@@ -56,7 +57,7 @@ export function PolicyPreview({ policy, customCoverPng, authorApproval, assetSco
       className="policy-preview-document mx-auto max-w-4xl overflow-hidden bg-[var(--doc-paper)] text-[var(--doc-ink)] shadow-[0_18px_50px_rgba(42,50,42,.14)]"
     >
       <style>{`${fontFaceCssFor(coverFontFamilies(model))}${previewStyles}${previewEntranceStyles}`}</style>
-      <PolicyCover model={model} policy={policy} customCoverPng={customCoverPng} assetScope={assetScope} />
+      <PolicyCover model={model} policy={policy} customCoverPng={customCoverPng} coverLogo={coverLogo} assetScope={assetScope} />
       {policy.showTableOfContents && <PolicyToc model={model} />}
       <RunningHeader model={model} policy={policy} assetScope={assetScope} />
       <main className={`policy-main ${theme.collection === "professional" ? `professional-main professional-main-${theme.layout.professionalVariant || "corporate"}` : ""}`}>
@@ -130,7 +131,7 @@ function coverFontFamilies(model: DocumentRenderModel): string[] {
   ];
 }
 
-export function PolicyCover({ model, policy, customCoverPng, showElements = true, assetScope, thumbnail = false }: { model: DocumentRenderModel; policy: Policy; customCoverPng?: string; showElements?: boolean; assetScope?: PolicyCraftWorkspaceScope | null; thumbnail?: boolean }) {
+export function PolicyCover({ model, policy, customCoverPng, coverLogo, showElements = true, assetScope, thumbnail = false }: { model: DocumentRenderModel; policy: Policy; customCoverPng?: string; coverLogo?: string; showElements?: boolean; assetScope?: PolicyCraftWorkspaceScope | null; thumbnail?: boolean }) {
   if (model.cover.composition) {
     return customCoverPng
       ? <section className="policy-cover policy-custom-cover" data-cover-mode="custom"><img src={customCoverPng} alt="Custom cover" className="policy-custom-cover-rendered" /></section>
@@ -147,7 +148,7 @@ export function PolicyCover({ model, policy, customCoverPng, showElements = true
     {feature}
     <div className="policy-cover-simplified-brand">
       {brand.kind === "logo"
-        ? <img src={coverAssetSource(brand.source, assetScope, thumbnail)} alt="Company logo" className="policy-cover-logo object-contain" />
+        ? <img src={coverLogo ?? coverAssetSource(brand.source, assetScope, thumbnail)} alt="Company logo" className="policy-cover-logo object-contain" />
         : <p className="policy-cover-company">{brand.text}</p>}
     </div>
     <h1>{model.cover.policyLabel}</h1>
@@ -221,7 +222,7 @@ function PolicyToc({ model }: { model: DocumentRenderModel }) {
     : model.tocEntries;
   const layout = model.theme.layout.toc;
   const TocList = model.listFormatting.outline === "bullet" ? "ul" : "ol";
-  if (model.theme.collection === "professional") return <section className={`policy-toc professional-toc professional-toc-${model.theme.layout.professionalVariant || "corporate"}`}><h2>Contents</h2><TocList>{entries.map(entry => <li key={entry.id}><a href={`#${entry.id}`}><span>{listMarkerText(model.listFormatting.outline, entry.index)}</span>{entry.title}</a></li>)}</TocList></section>;
+  if (model.theme.collection === "professional") return <section className={`policy-toc professional-toc professional-toc-${model.theme.layout.professionalVariant || "corporate"}`}><h2>Contents</h2><TocList>{entries.map(entry => <li key={entry.id}><a href={`#${entry.id}`}><span>{listMarkerText(model.listFormatting.outline, entry.index)}</span>{entry.title}{/* Pages exist only in print: lib/pdf/print-document.tsx fills the slot after a first pass. */}<small className="toc-page" data-toc-page={entry.id} /></a></li>)}</TocList></section>;
 
   if (layout === "rail-index") {
     return (
@@ -393,7 +394,7 @@ function Blocks({ blocks, recipe }: { blocks: RichTextBlock[]; recipe: string })
 function Acknowledgement({ model }: { model: DocumentRenderModel }) {
   const acknowledgement = model.acknowledgement!;
   const authorApproval = acknowledgement.authorApproval;
-  return <section className={`policy-acknowledgement acknowledgement-${model.theme.layout.acknowledgement}`}><span className="ack-kicker">Acknowledgement · Final page</span><h2>{acknowledgement.title}</h2><p>{acknowledgement.statement}</p><div className="ack-fields">{acknowledgement.fields.map(({ label, value }) => <div key={label} className={label === "Signature" ? "ack-signature" : ""}><span>{label}</span>{label === "Signature" && authorApproval ? <div className="ack-signature-mark"><img src={authorApproval.signatureDataUrl} alt="Signature" /></div> : value ? <div className="ack-field-value">{value}</div> : <i />}</div>)}</div></section>;
+  return <section id="acknowledgement" className={`policy-acknowledgement acknowledgement-${model.theme.layout.acknowledgement}`}><span className="ack-kicker">Acknowledgement · Final page</span><h2>{acknowledgement.title}</h2><p>{acknowledgement.statement}</p><div className="ack-fields">{acknowledgement.fields.map(({ label, value }) => <div key={label} className={label === "Signature" ? "ack-signature" : ""}><span>{label}</span>{label === "Signature" && authorApproval ? <div className="ack-signature-mark"><img src={authorApproval.signatureDataUrl} alt="Signature" /></div> : value ? <div className="ack-field-value">{value}</div> : <i />}</div>)}</div></section>;
 }
 
 const previewStyles = `
@@ -662,6 +663,8 @@ const previewStyles = `
 
   .policy-running-header { display: grid; grid-template-columns: 1fr auto 1fr; min-height: 58px; align-items: center; margin: 0 50px 14px; color: var(--doc-muted); font-size: 8px; letter-spacing: .1em; text-transform: uppercase; }
   .policy-running-header-brand { display: flex; min-width: 0; align-items: center; }
+  /* The same box the PDF and Word headers fit the logo into (runningLogoFit). */
+  .policy-running-header-brand img { display: block; width: auto; height: auto; max-width: var(--doc-running-logo-width); max-height: var(--doc-running-logo-height); object-fit: contain; }
   .policy-running-header-brand.logo-position-left { grid-column: 1; justify-content: flex-start; }
   .policy-running-header-brand.logo-position-center { grid-column: 2; justify-content: center; }
   .policy-running-header-brand.logo-position-right { grid-column: 3; justify-content: flex-end; }
@@ -871,6 +874,9 @@ const previewStyles = `
   .professional-toc li { padding: 4mm 0; border-bottom: 0; }
   .professional-toc a { text-decoration: none; color: var(--doc-ink); display: flex; gap: 6mm; }
   .professional-toc a span { color: var(--doc-muted); font-variant-numeric: tabular-nums; }
+  .professional-toc .toc-page { display: none; }
+  /* Contents titles are short labels: justifying one that wraps spreads its words apart. */
+  [data-content-alignment="justify"]:not([data-professional-variant="institutional"]) .professional-toc a { text-align: left; }
   [data-collection="professional"] .policy-section { padding: 0; margin-bottom: calc(9mm * var(--doc-density-factor)); border: 0; background: transparent; }
   [data-collection="professional"] .policy-section-heading { margin-bottom: 5mm; padding-bottom: 3mm; border-bottom: 1px solid var(--doc-line); }
   [data-collection="professional"] p { text-align: var(--doc-content-align); }

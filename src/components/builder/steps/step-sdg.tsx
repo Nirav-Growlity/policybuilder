@@ -3,7 +3,7 @@
 import * as React from "react";
 import Image from "next/image";
 import { useBuilder } from "@/lib/store";
-import { SDG_DATA } from "@/lib/constants";
+import { SDG_DATA, limitSuggestedSdgs } from "@/lib/constants";
 import { Panel, Badge } from "@/components/ui/panel";
 import { AIActionButton } from "@/components/ui/ai-action-button";
 import { streamAI } from "@/lib/ai/client";
@@ -46,15 +46,20 @@ export function StepSDG() {
   const generate = async (customPrompt?: string) => {
     const { reveal, signal } = streams.start("sdg", GOAL_PACE);
     try {
+      // The server streams the model's raw text, so partials are held to the policy type's goals here too.
+      const allowed = (goals: unknown) => limitSuggestedSdgs(policy.policyType, goals);
       const r = await streamAI({ type: "sdg", policy, customPrompt }, {
         signal,
-        onPartial: (partial) => reveal.set(encodeGoals(partial.sdgs)),
+        onPartial: (partial) => reveal.set(encodeGoals(allowed(partial.sdgs))),
       });
-      const sdgs = Array.from(new Set((r.sdgs ?? []).filter(isGoal)));
+      const suggested = Array.from(new Set((r.sdgs ?? []).filter(isGoal)));
+      const sdgs = allowed(suggested);
       if (sdgs.length) {
         await reveal.finish(encodeGoals(sdgs));
         updatePolicy(() => ({ sdgs: [...sdgs].sort((a, b) => a - b) }));
         push(signal.aborted ? `Stopped with ${sdgs.length} goal${sdgs.length === 1 ? "" : "s"} suggested` : "SDGs suggested", signal.aborted ? "info" : "success");
+      } else if (suggested.length) {
+        push("None of the suggested goals relate to the environment, so your selection was not changed. Select goals yourself, or try again.", "info");
       } else if (signal.aborted) {
         push("Stopped before any goals were suggested", "info");
       }

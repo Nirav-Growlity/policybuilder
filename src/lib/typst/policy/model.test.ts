@@ -58,15 +58,28 @@ test("every family the font picker offers has a TTF for Typst", () => {
 test("the page geometry follows the Chromium print margins", async () => {
   const plain = (await preparePolicyTypstRender(themedPolicy("standard-pack"))).model;
   assert.deepEqual([plain.page.marginTopMm, plain.page.marginXMm, plain.page.marginBottomMm], [22, 22, 22]);
-  assert.deepEqual(plain.header.brand, { kind: "name", text: plain.meta.author, widthMm: 28 });
+  assert.deepEqual(plain.header.brand, { kind: "name", text: plain.meta.author, widthMm: 46 });
 
   const withLogo = themedPolicy("standard-pack");
   withLogo.company.companyLogo = ONE_PIXEL_PNG;
-  // At the default size the logo fits the 22 mm margin; a large one needs more room.
+  // Even the default 46 x 12 mm logo box needs more than the 22 mm margin; a large one needs more still.
   withLogo.documentThemeOverrides = { schemaVersion: 1, logoScale: 180 };
   const logoModel = (await preparePolicyTypstRender(withLogo)).model;
   assert.equal(logoModel.header.brand.kind, "logo");
   assert.ok(logoModel.page.marginTopMm > 22, "a logo reserves a taller header band");
+});
+
+test("the standard cover and the running header share the logo cropped to its artwork", async () => {
+  const policy = themedPolicy("standard-pack");
+  const art = await sharp({ create: { width: 500, height: 100, channels: 4, background: "#126845" } }).png().toBuffer();
+  const padded = await sharp(art).extend({ top: 60, bottom: 60, left: 100, right: 100, background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer();
+  policy.company.companyLogo = `data:image/png;base64,${padded.toString("base64")}`;
+  const { model, assets } = await preparePolicyTypstRender(policy);
+  assert.ok(model.cover.kind !== "composition" && model.cover.brand.kind === "logo" && model.header.brand.kind === "logo");
+  assert.equal(model.cover.brand.image, model.header.brand.image);
+  const drawn = assets.find((asset) => `/${asset.path}` === (model.cover.kind !== "composition" && model.cover.brand.kind === "logo" ? model.cover.brand.image : ""))!;
+  const { width, height } = await sharp(drawn.content).metadata();
+  assert.deepEqual([width, height], [500, 100]);
 });
 
 test("an AI cover becomes one full-page raster with live text layers", async () => {

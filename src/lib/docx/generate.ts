@@ -4,7 +4,10 @@ import {
   BorderStyle,
   Document,
   Footer,
+  FrameAnchorType,
+  FrameWrap,
   Header,
+  HeightRule,
   HorizontalPositionAlign,
   HorizontalPositionRelativeFrom,
   ImageRun,
@@ -17,6 +20,7 @@ import {
   Paragraph,
   SectionType,
   ShadingType,
+  TabStopType,
   Table,
   TableCell,
   TableLayoutType,
@@ -34,8 +38,9 @@ import {
   docPropertiesUniqueNumericIdGen,
 } from "docx";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { A4, pageBorderSpaceMm, pageFooterDistanceMm, pageMarginMm } from "../page-geometry";
-import { getPolicyDocumentTheme, runningLogoFit } from "../document-themes";
+import { A4, pageBorderSpaceMm, pageFooterDistanceMm, pageHeaderLogoTopMm, pageMarginMm } from "../page-geometry";
+import { getPolicyDocumentTheme, logoScaleFactor, runningLogoFit } from "../document-themes";
+import { decodeLogoDataUrl, fitRunningLogo, prepareRunningLogo } from "../running-logo";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
@@ -51,10 +56,15 @@ import { embedDocumentFontStyles, embeddedDocumentFonts } from "./document-fonts
 import { resolveCoverTextLayout } from "../cover-renderer";
 import { renderCoverRaster } from "../cover-raster";
 import { listMarkerText } from "../list-formatting";
+import { fontLineMetrics } from "../typst/fonts";
 
 type Typography = NonNullable<Policy["typography"]>;
 type DocBlock = Paragraph | Table;
-type LogoImage = { data: Uint8Array; type: "png" | "jpg"; width: number; height: number } | null;
+type LogoImage = { data: Uint8Array; type: "png" | "jpg"; width: number; height: number; /** Vector artwork, which may be drawn larger than its pixels. */ scalable?: boolean } | null;
+
+/** The page each contents target (section id, "acknowledgement") is on, as laid out by Typst. */
+export type DocxPageNumbers = { anchors: Record<string, number> };
+export type DocxOptions = { pages?: DocxPageNumbers };
 
 const PAGE_WIDTH = 11906;
 const PAGE_HEIGHT = 16838;
@@ -81,10 +91,36 @@ function docxTableLabelAlignment(value: DocumentTextAlignment) {
   return docxContentAlignment(tableLabelAlignment(value));
 }
 
-export async function generateDocx(inputPolicy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<Buffer> {
+/**
+ * Word works the contents page numbers out for itself (see `contentsPageHeader`);
+ * `options.pages` is what viewers that never update fields show instead.
+ */
+export async function generateDocx(inputPolicy: Policy, authorApproval?: AuthorApprovalRenderData, options: DocxOptions = {}): Promise<Buffer> {
   const theme = getPolicyDocumentTheme(inputPolicy);
   const margin = theme.collection === "professional" || theme.pageBorder.enabled ? Math.round(pageMarginMm(theme.pageBorder) * A4.pointsPerMm * 20) : 1000;
-  return geometry.run(margin, () => docPropertyIds.run(docPropertiesUniqueNumericIdGen(), () => generateDocxDocument(inputPolicy, authorApproval)));
+  return geometry.run(margin, () => docPropertyIds.run(docPropertiesUniqueNumericIdGen(), () => generateDocxDocument(inputPolicy, authorApproval, options.pages)));
+}
+
+const bookmarkNames = new WeakMap<object, Map<string, string>>();
+
+/**
+ * A section's Word bookmark. PAGEREF only resolves names that start with a
+ * letter and hold letters, digits and underscores (40 at most), which section
+ * ids ("standard-focus") do not; names stay unique within a document.
+ */
+function wordBookmark(model: DocumentRenderModel, id: string): string {
+  let names = bookmarkNames.get(model);
+  if (!names) bookmarkNames.set(model, names = new Map());
+  let name = names.get(id);
+  if (!name) {
+    const clean = id.replace(/[^A-Za-z0-9_]/g, "_");
+    const base = /^[A-Za-z]/.test(clean) ? clean : `a_${clean}`;
+    const taken = new Set(names.values());
+    name = base.slice(0, 40);
+    for (let copy = 2; taken.has(name); copy++) name = `${base.slice(0, 40 - String(copy).length - 1)}_${copy}`;
+    names.set(id, name);
+  }
+  return name;
 }
 
 function drawingAltText(name: string, description = name) {
@@ -92,12 +128,16 @@ function drawingAltText(name: string, description = name) {
   if (!nextId) throw new Error("Word drawing properties must be created during DOCX generation.");
   return { id: String(nextId()), title: name, description, name };
 }
-async function generateDocxDocument(inputPolicy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<Buffer> {
+async function generateDocxDocument(inputPolicy: Policy, authorApproval?: AuthorApprovalRenderData, pages?: DocxPageNumbers): Promise<Buffer> {
   const policy = normalizePolicyQuantitative(inputPolicy);
   const model = buildDocumentRenderModel(policy, authorApproval);
   const { theme, typography } = model;
   const spacingScale = densityScale(theme.density);
   const logoImage = await logoFromDataUrl(policy.company.companyLogo);
+  // Both the running header and the standard cover draw the logo cropped to its artwork. A
+  // vector logo has nothing to crop, and its header copy is 4x size, so the cover keeps its own.
+  const headerLogo = await runningLogoFromDataUrl(policy.company.companyLogo);
+  const coverLogo = headerLogo?.scalable ? logoImage : headerLogo;
   const featureImage = await logoFromDataUrl(model.featureImage?.dataUrl);
   const logoAlignment = policy.logoPosition === "right" ? AlignmentType.RIGHT : policy.logoPosition === "center" ? AlignmentType.CENTER : AlignmentType.LEFT;
   const sdgImages = policy.sdgDisplay === "tiles" ? await loadSdgImages(policy.sdgs) : new Map<number, Uint8Array>();
@@ -111,16 +151,21 @@ async function generateDocxDocument(inputPolicy: Policy, authorApproval?: Author
   const customCoverElements = customCover ? await buildEditableCustomCoverElements(policy, model) : [];
   if (!customCover) {
     // Keep the cover clean. The logo is supplied by the default running header.
-    children.push(...buildCover(model, logoImage, logoAlignment));
+    children.push(...buildCover(model, coverLogo, logoAlignment));
   }
   if (model.featureImage?.placement === "cover" && featureImage) {
     children.push(imageParagraph(featureImage, AlignmentType.CENTER, 520, 220, 120, model.featureImage.altText));
   }
-  if (policy.showTableOfContents) {
+  // The contents pages are Word sections of their own, because their header carries the page numbers.
+  const contents = policy.showTableOfContents && theme.collection === "professional" ? contentsLayout(model, headerLogo, pages) : [];
+  const coverChildren = contents.length && !customCover ? children.splice(0) : [];
+  if (contents.length) {
+    // The section breaks around the contents already start new pages.
+  } else if (policy.showTableOfContents) {
     // A custom cover already ends with a NEXT_PAGE section break. Adding a
     // leading page break here would create an entirely blank page after it.
     if (!customCover) children.push(new Paragraph({ children: [new PageBreak()] }));
-    children.push(...buildToc(model), new Paragraph({ children: [new PageBreak()] }));
+    children.push(...buildToc(model, pages), new Paragraph({ children: [new PageBreak()] }));
   } else if (!customCover) {
     children.push(new Paragraph({ children: [new PageBreak()] }));
   }
@@ -132,7 +177,8 @@ async function generateDocxDocument(inputPolicy: Policy, authorApproval?: Author
   model.sections.forEach((section, index) => {
     const content = renderSectionContent(section, model, policy, sdgImages, sectionContentWidth(section, theme));
     const beforeAcknowledgement = theme.collection === "professional" && Boolean(model.acknowledgement) && index === model.sections.length - 1;
-    children.push(...wrapSection(section, content, model, spacingScale, !beforeAcknowledgement));
+    // Word drops the space above a heading after a page break, but not at the start of a Word section.
+    children.push(...wrapSection(section, content, model, spacingScale, !beforeAcknowledgement, contents.length > 0 && !children.length));
   });
 
   if (model.acknowledgement) {
@@ -157,15 +203,19 @@ async function generateDocxDocument(inputPolicy: Policy, authorApproval?: Author
   const customCoverBorders = theme.pageBorder.enabled && theme.pageBorder.scope !== "all-except-cover" ? pageBorderDefinition("allPages") : undefined;
   const customBodyBorders = theme.pageBorder.enabled && theme.pageBorder.scope !== "cover" ? pageBorderDefinition("allPages") : undefined;
   const pageSize = { width: PAGE_WIDTH, height: PAGE_HEIGHT };
+  // With contents pages the cover is a section of its own too, custom or not.
+  const separateCover = Boolean(customCover) || contents.length > 0;
   const regularPage = {
     size: pageSize,
-    ...(customCover ? (customBodyBorders ? { borders: customBodyBorders } : {}) : (pageBorders ? { borders: pageBorders } : {})),
+    ...(separateCover ? (customBodyBorders ? { borders: customBodyBorders } : {}) : (pageBorders ? { borders: pageBorders } : {})),
     margin: {
       top: pageMargin(),
       right: pageMargin(),
       bottom: pageMargin(),
       left: pageMargin(),
       footer: Math.round(pageFooterDistanceMm(theme.pageBorder) * A4.pointsPerMm * 20),
+      // Word's default header distance would put the logo on a wide border.
+      ...(theme.pageBorder.enabled ? { header: Math.round(pageHeaderLogoTopMm(theme.pageBorder) * A4.pointsPerMm * 20) } : {}),
     },
   };
   const fontFamilies = [
@@ -234,28 +284,34 @@ async function generateDocxDocument(inputPolicy: Policy, authorApproval?: Author
         },
       ],
     },
-    sections: customCover ? [
-      {
+    sections: [
+      ...(customCover ? [{
         properties: {
           page: { size: pageSize, ...(customCoverBorders ? { borders: customCoverBorders } : {}), margin: { top: 0, right: 0, bottom: 0, left: 0 } },
         },
         // Keep the artwork and editable text/media layers in the document body.
         children: [customCoverParagraph(customCover, customCoverElements)],
-      },
-      {
+      }] : [{
+        properties: { page: { ...regularPage, ...(pageBorders ? { borders: pageBorders } : {}) }, titlePage: true },
+        // The preview keeps the cover free of running furniture; Word needs an
+        // explicit first-page header/footer to achieve the same composition.
+        headers: { first: buildPageBackgroundHeader(model), default: buildHeader(model, headerLogo, logoAlignment) },
+        footers: { first: new Footer({ children: [new Paragraph("")] }), default: buildFooter(model) },
+        children: contents.length ? coverChildren : children,
+      }]),
+      ...contents.map((page) => ({
+        properties: { type: SectionType.NEXT_PAGE, page: { ...regularPage, margin: { ...regularPage.margin, top: -page.top } } },
+        headers: { default: contentsPageHeader(page, model, headerLogo, logoAlignment, pages) },
+        footers: { default: buildFooter(model) },
+        children: page.children,
+      })),
+      ...(separateCover ? [{
         properties: { type: SectionType.NEXT_PAGE, page: regularPage },
-        headers: { default: buildHeader(model, logoImage, logoAlignment) },
+        headers: { default: buildHeader(model, headerLogo, logoAlignment) },
         footers: { default: buildFooter(model) },
         children,
-      },
-    ] : [{
-      properties: { page: regularPage, titlePage: true },
-      // The preview keeps the cover free of running furniture; Word needs an
-      // explicit first-page header/footer to achieve the same composition.
-      headers: { first: buildPageBackgroundHeader(model), default: buildHeader(model, logoImage, logoAlignment) },
-      footers: { first: new Footer({ children: [new Paragraph("")] }), default: buildFooter(model) },
-      children,
-    }],
+      }] : []),
+    ],
   });
 
   return embedDocumentFontStyles(await convertSoftHyphens((await Packer.toBuffer(doc)) as Buffer), fontFamilies);
@@ -281,9 +337,11 @@ function coverCompanyParagraph(text: string, theme: DocumentThemeDefinition, typ
 
 function buildCover(model: DocumentRenderModel, logo: LogoImage, logoAlignment: typeof AlignmentType[keyof typeof AlignmentType]): DocBlock[] {
   const { theme, typography, cover } = model;
-  const logoScale = theme.logoScale === "small" ? .72 : theme.logoScale === "large" ? 1.28 : 1;
-  const brand = logo
-    ? imageParagraph(logo, logoAlignment, Math.round(165 * logoScale), Math.round(76 * logoScale), 360, "Company logo")
+  // The logo keeps its proportions inside the size-slider box (it was forced to 165 x 76).
+  const factor = logoScaleFactor(theme.logoScale);
+  const logoSize = logo ? containedSize(logo, Math.round(165 * factor), Math.round(76 * factor)) : null;
+  const brand = logo && logoSize
+    ? imageParagraph(logo, logoAlignment, logoSize.width, logoSize.height, 360, "Company logo")
     : coverCompanyParagraph(cover.companyName, theme, typography, undefined, logoAlignment);
 
   return [
@@ -294,14 +352,155 @@ function buildCover(model: DocumentRenderModel, logo: LogoImage, logoAlignment: 
   ];
 }
 
-function buildToc(model: DocumentRenderModel): DocBlock[] {
-  if (model.theme.collection === "professional") {
-    const alignment = docxContentAlignment(model.theme.textAlignment);
-    return [new Paragraph({ style: "PolicyHeading", alignment, spacing: { after: 597 }, children: [new TextRun({ text: "Contents", bold: true, color: documentHex(model.theme.colors.primary), size: 34, font: model.typography.headingFontFamily || model.typography.fontFamily })] }), ...model.tocEntries.map((entry) => tocParagraph(entry, model, "leaders"))];
-  }
-  const entries = model.acknowledgement
+/** The contents entries: every section, then the acknowledgement when the policy has one. */
+function tocEntries(model: DocumentRenderModel) {
+  return model.acknowledgement
     ? [...model.tocEntries, { id: "acknowledgement", index: model.tocEntries.length + 1, title: model.acknowledgement.title }]
     : model.tocEntries;
+}
+
+type TocEntry = ReturnType<typeof tocEntries>[number];
+type ContentsRow = { entry: TocEntry; lines: string[] };
+/** One contents page: where its text starts (twips from the page top), its rows, and where the first row is. */
+type ContentsPage = { top: number; rowsTop: number; rows: ContentsRow[]; children: DocBlock[] };
+
+const CONTENTS_HEADING_LINE = 440;
+const CONTENTS_HEADING_AFTER = 597;
+const CONTENTS_ROW_AFTER = 340;
+const CONTENTS_NUMBER_WIDTH = 900;
+const HEADER_AFTER = 480;
+const CJK = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/;
+const CONTENTS_TOKEN = new RegExp(` ?(?:${CJK.source}|(?:(?!${CJK.source})\\S)+)`, "g");
+const contentsRowLine = (typography: Typography) => Math.round(10.5 * typography.lineSpacing * 20);
+
+/** The height Word gives a line of a font, in em. */
+function wordLineHeight(family: string) {
+  try {
+    const m = fontLineMetrics(family);
+    if (m.useTypo) return m.typoAscent + m.typoDescent + m.typoLineGap;
+    const win = m.winAscent + m.winDescent;
+    return win + Math.max(0, m.hheaLineGap - (win - m.hheaAscent - m.hheaDescent));
+  } catch {
+    return 1.25;
+  }
+}
+
+/**
+ * Breaks a contents title where it could run into the page numbers. Widths are
+ * generous, so Word never wraps a line again: the number beside a row relies on
+ * knowing how tall every row above it is.
+ */
+function contentsTitleLines(title: string, family: string, widthTwips: number): string[] {
+  const em = (char: string) => CJK.test(char) ? 1.02 : /mono/i.test(family) ? 0.6 : /[MW@%mw]/.test(char) ? 0.95 : /[A-Z&]/.test(char) ? 0.74 : /[ .,;:'()ijltfrI-]/.test(char) ? 0.4 : 0.6;
+  const width = (text: string) => [...text].reduce((sum, char) => sum + em(char), 0) * 210;
+  const lines: string[] = [];
+  // Chinese, Japanese and Korean titles have no spaces to break at, so any of their characters may start a line.
+  for (const token of title.trim().replace(/\s+/g, " ").match(CONTENTS_TOKEN) ?? []) {
+    const joined = lines.length ? lines[lines.length - 1] + token : token;
+    if (lines.length && width(joined) <= widthTwips) lines[lines.length - 1] = joined;
+    else lines.push(token.trimStart());
+  }
+  return lines.length ? lines : [title];
+}
+
+/**
+ * Lays the contents out by hand, page by page, so the header of each page can
+ * set the page numbers level with the entries in the body. Every line is exact
+ * and the text starts at a fixed height, right below the running header.
+ */
+function contentsLayout(model: DocumentRenderModel, logo: LogoImage, numbers?: DocxPageNumbers): ContentsPage[] {
+  const { theme, typography } = model;
+  const headerDistance = theme.pageBorder.enabled ? pageHeaderLogoTopMm(theme.pageBorder) * A4.pointsPerMm * 20 : 708;
+  const lineHeight = wordLineHeight(typography.fontFamily) * 20;
+  const brand = getRunningHeaderBrand({ name: model.cover.companyName, companyLogo: model.cover.logo });
+  const brandHeight = brand.kind === "logo" && logo ? runningLogoPixels(logo, theme).height * 15 : 7 * lineHeight;
+  const top = Math.max(pageMargin(), Math.ceil(headerDistance + typography.paragraphSize * lineHeight + brandHeight + HEADER_AFTER));
+  const bottom = Math.max(pageMargin(), Math.round(pageFooterDistanceMm(theme.pageBorder) * A4.pointsPerMm * 20) + 520) + 400;
+  const line = contentsRowLine(typography);
+
+  const pages: ContentsPage[] = [];
+  let y = 0;
+  for (const entry of tocEntries(model)) {
+    const marker = `${listMarkerText(model.listFormatting.outline, entry.index)}   `;
+    const lines = contentsTitleLines(entry.title, typography.fontFamily, contentWidth() - CONTENTS_NUMBER_WIDTH - marker.length * 130);
+    const height = lines.length * line + CONTENTS_ROW_AFTER;
+    if (!pages.length || y + height > PAGE_HEIGHT - bottom) {
+      const heading = pages.length ? [] : [new Paragraph({
+        style: "PolicyHeading",
+        alignment: docxContentAlignment(theme.textAlignment),
+        spacing: { before: 0, after: CONTENTS_HEADING_AFTER, line: CONTENTS_HEADING_LINE, lineRule: LineRuleType.EXACT },
+        children: [new TextRun({ text: "Contents", bold: true, color: documentHex(theme.colors.primary), size: 34, font: typography.headingFontFamily || typography.fontFamily })],
+      })];
+      y = top + (heading.length ? CONTENTS_HEADING_LINE + CONTENTS_HEADING_AFTER : 0);
+      pages.push({ top, rowsTop: y, rows: [], children: heading });
+    }
+    const page = pages[pages.length - 1];
+    page.rows.push({ entry, lines });
+    page.children.push(new Paragraph({
+      spacing: { before: 0, after: CONTENTS_ROW_AFTER, line, lineRule: LineRuleType.EXACT },
+      alignment: AlignmentType.LEFT,
+      children: [new InternalHyperlink({
+        anchor: wordBookmark(model, entry.id),
+        children: [
+          new TextRun({ text: marker, bold: true, color: documentHex(theme.colors.primary), size: 21, font: typography.headingFontFamily || typography.fontFamily }),
+          ...lines.map((text, index) => new TextRun({ text, break: index ? 1 : 0, color: documentHex(theme.colors.primary), size: 21, font: typography.fontFamily })),
+        ],
+      }), unseenPageNumber(numbers?.anchors[entry.id] ?? 0)],
+    }));
+    y += height;
+  }
+  return pages;
+}
+
+/**
+ * The entry's page number for readers that skip page headers. Word takes the
+ * empty choice and never shows it; the policy importer (lib/docx/parse.ts) reads
+ * the fallback, and knows a contents entry by the number it ends with.
+ */
+function unseenPageNumber(page: number): ParagraphChild {
+  const xml = `<w:r><mc:AlternateContent><mc:Choice Requires="wps"/><mc:Fallback><w:t xml:space="preserve"> ${page}</w:t></mc:Fallback></mc:AlternateContent></w:r>`;
+  return (ImportedXmlComponent.fromXmlString(xml) as unknown as { root: ParagraphChild[] }).root[0];
+}
+
+/**
+ * The running header of a contents page, plus its page numbers.
+ *
+ * Word paginates differently from the PDF, and it never refreshes a PAGEREF in
+ * the body by itself: `w:dirty` and `updateFields` both ask the reader first,
+ * and do nothing where "Update automatic links at open" is off. Fields in a
+ * header are refreshed when the page is drawn, silently, so the numbers live
+ * here, in a frame beside the entries. That first draw comes before the later
+ * pages are laid out, though, and would leave their entries on the last page Word
+ * had reached. Word sets a header paragraph again when its NUMPAGES changes, so
+ * every row carries a hidden one (one for the whole frame only fixes its own row).
+ */
+function contentsPageHeader(page: ContentsPage, model: DocumentRenderModel, logo: LogoImage, alignment: typeof AlignmentType[keyof typeof AlignmentType], pages?: DocxPageNumbers) {
+  const { theme, typography } = model;
+  const line = contentsRowLine(typography);
+  const run = { font: typography.fontFamily, size: 21, color: documentHex(theme.colors.primary) };
+  const heights = page.rows.map((row) => row.lines.length * line + CONTENTS_ROW_AFTER);
+  const numbers = page.rows.map(({ entry }, index) => new Paragraph({
+    frame: {
+      type: "absolute",
+      position: { x: PAGE_WIDTH - pageMargin() - CONTENTS_NUMBER_WIDTH, y: page.rowsTop },
+      width: CONTENTS_NUMBER_WIDTH,
+      height: heights.reduce((total, height) => total + height, 0),
+      rule: HeightRule.ATLEAST,
+      wrap: FrameWrap.NONE,
+      anchor: { horizontal: FrameAnchorType.PAGE, vertical: FrameAnchorType.PAGE },
+    },
+    alignment: AlignmentType.RIGHT,
+    spacing: { before: 0, after: heights[index] - line, line, lineRule: LineRuleType.EXACT },
+    children: [
+      ...fieldRuns(`PAGEREF ${wordBookmark(model, entry.id)} \\h`, pages?.anchors[entry.id], run),
+      ...fieldRuns("NUMPAGES", 0, run, true),
+    ],
+  }));
+  return buildHeader(model, logo, alignment, numbers);
+}
+
+function buildToc(model: DocumentRenderModel, pages?: DocxPageNumbers): DocBlock[] {
+  const entries = tocEntries(model);
   const { theme, typography } = model;
   const primary = documentHex(theme.colors.primary);
   const accent = documentHex(theme.colors.accent);
@@ -320,7 +519,7 @@ function buildToc(model: DocumentRenderModel): DocBlock[] {
       ], rail, { fill: primary }),
       tableCell([
          new Paragraph({ spacing: { after: 280 }, children: [new TextRun({ text: "Contents", bold: true, size: 38, color: documentHex(theme.colors.primary), font: typography.headingFontFamily || typography.fontFamily })] }),
-        ...entries.map((entry) => tocParagraph(entry, model, "rail")),
+        ...entries.map((entry) => tocParagraph(entry, model, "rail", pages, body - CELL_MARGIN * 2)),
       ], body),
     ] })], [rail, body])];
   }
@@ -333,7 +532,7 @@ function buildToc(model: DocumentRenderModel): DocBlock[] {
         const entry = pair[slot];
         return entry ? tableCell([
           new Paragraph({ spacing: { after: 80 }, children: [new TextRun({ text: listMarkerText(model.listFormatting.outline, entry.index), color: primary, size: 36, font: typography.headingFontFamily || typography.fontFamily })] }),
-          new Paragraph({ spacing: { after: 70 }, children: [new InternalHyperlink({ anchor: entry.id, children: [new TextRun({ text: entry.title, bold: true, color: documentHex(theme.colors.primary), size: 20, font: typography.fontFamily })] })] }),
+          new Paragraph({ spacing: { after: 70 }, children: [new InternalHyperlink({ anchor: wordBookmark(model, entry.id), children: [new TextRun({ text: entry.title, bold: true, color: documentHex(theme.colors.primary), size: 20, font: typography.fontFamily })] })] }),
           new Paragraph({ children: [new TextRun({ text: "SECTION", color: documentHex(theme.colors.muted), size: 13, characterSpacing: 35, font: typography.fontFamily })] }),
         ], tileWidth, { fill: documentHex(theme.colors.soft), margins: { top: 180, bottom: 180, left: 190, right: 190 } }) : tableCell([new Paragraph("")], tileWidth);
       }),
@@ -351,7 +550,7 @@ function buildToc(model: DocumentRenderModel): DocBlock[] {
     return [
       new Paragraph({ border: { top: border(accent, 18) }, spacing: { after: 100 }, children: [new TextRun({ text: "INDEX", bold: true, color: accent, size: 15, characterSpacing: 60, font: typography.fontFamily })] }),
       new Paragraph({ spacing: { after: 360 }, children: [new TextRun({ text: "Inside this policy", bold: true, color: primary, size: 44, font: typography.headingFontFamily || typography.fontFamily })] }),
-      fixedTable([new TableRow({ children: columns.map((column) => tableCell(column.map((entry) => tocParagraph(entry, model, "editorial")), half)) })], [half, half], { width: half * 2, cellSpacing: 160 }),
+      fixedTable([new TableRow({ children: columns.map((column) => tableCell(column.map((entry) => tocParagraph(entry, model, "editorial", pages, half - CELL_MARGIN * 2)), half)) })], [half, half], { width: half * 2, cellSpacing: 160 }),
     ];
   }
 
@@ -365,33 +564,55 @@ function buildToc(model: DocumentRenderModel): DocBlock[] {
         new TextRun({ text: "  --------", color: accent, size: 14 }),
       ],
     }),
-    ...entries.map((entry) => tocParagraph(entry, model, "leaders")),
+    ...entries.map((entry) => tocParagraph(entry, model, "leaders", pages)),
   ];
 }
 
-function tocParagraph(entry: { id: string; index: number; title: string }, model: DocumentRenderModel, mode: "leaders" | "rail" | "editorial") {
+/** A Word field with the result it shows until Word updates it. */
+function fieldRuns(instruction: string, cached: number | undefined, run: { font: string; size: number; color: string }, hidden = false): ParagraphChild[] {
+  const font = run.font.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const rpr = `<w:rPr><w:rFonts w:ascii="${font}" w:hAnsi="${font}" w:cs="${font}" w:eastAsia="${font}"/>${hidden ? "<w:vanish/>" : ""}<w:color w:val="${run.color}"/><w:sz w:val="${run.size}"/><w:szCs w:val="${run.size}"/></w:rPr>`;
+  return [
+    `<w:r>${rpr}<w:fldChar w:fldCharType="begin"/></w:r>`,
+    `<w:r>${rpr}<w:instrText xml:space="preserve"> ${instruction} </w:instrText></w:r>`,
+    `<w:r>${rpr}<w:fldChar w:fldCharType="separate"/></w:r>`,
+    `<w:r>${rpr}<w:t>${cached ?? ""}</w:t></w:r>`,
+    `<w:r>${rpr}<w:fldChar w:fldCharType="end"/></w:r>`,
+  ].map((xml) => (ImportedXmlComponent.fromXmlString(xml) as unknown as { root: ParagraphChild[] }).root[0]);
+}
+
+function tocParagraph(entry: { id: string; index: number; title: string }, model: DocumentRenderModel, mode: "leaders" | "rail" | "editorial", pages?: DocxPageNumbers, tabWidth = contentWidth()) {
   const { theme, typography } = model;
   const professional = theme.collection === "professional" && mode === "leaders";
   const numberSize = mode === "editorial" ? 30 : 20;
+  const bookmark = wordBookmark(model, entry.id);
+  const titleSize = professional ? 21 : 20;
   return new Paragraph({
     ...(professional ? {} : { border: { bottom: border(documentHex(theme.colors.line), mode === "leaders" ? 3 : 5, mode === "leaders" ? BorderStyle.DOTTED : BorderStyle.SINGLE) } }),
     spacing: professional
       ? { before: 0, after: 340, line: Math.round(10.5 * typography.lineSpacing * 20), lineRule: LineRuleType.EXACT }
       : { before: mode === "editorial" ? 100 : 60, after: mode === "editorial" ? 120 : 95 },
-    children: [new InternalHyperlink({
-      anchor: entry.id,
-      children: [
-        new TextRun({ text: `${listMarkerText(model.listFormatting.outline, entry.index)}   `, bold: true, color: mode === "rail" ? documentHex(theme.colors.accent) : documentHex(theme.colors.primary), size: professional ? 21 : numberSize, font: typography.headingFontFamily || typography.fontFamily }),
-        new TextRun({ text: entry.title, color: documentHex(theme.colors.primary), size: professional ? 21 : 20, font: typography.fontFamily }),
-      ],
-    })],
+    // A right tab needs a left-aligned paragraph; justified, a wrapped title would also spread apart.
+    alignment: AlignmentType.LEFT,
+    tabStops: [{ type: TabStopType.RIGHT, position: tabWidth }],
+    children: [
+      new InternalHyperlink({
+        anchor: bookmark,
+        children: [
+          new TextRun({ text: `${listMarkerText(model.listFormatting.outline, entry.index)}   `, bold: true, color: mode === "rail" ? documentHex(theme.colors.accent) : documentHex(theme.colors.primary), size: professional ? 21 : numberSize, font: typography.headingFontFamily || typography.fontFamily }),
+          new TextRun({ text: entry.title, color: documentHex(theme.colors.primary), size: titleSize, font: typography.fontFamily }),
+        ],
+      }),
+      new TextRun({ children: ["\t"], size: titleSize }),
+      ...fieldRuns(`PAGEREF ${bookmark} \\h`, pages?.anchors[entry.id], { font: typography.fontFamily, size: titleSize, color: documentHex(theme.colors.primary) }),
+    ],
   });
 }
 
-function wrapSection(section: DocumentRenderSection, content: DocBlock[], model: DocumentRenderModel, spacingScale = 1, includeTrailingSpacing = true): DocBlock[] {
+function wrapSection(section: DocumentRenderSection, content: DocBlock[], model: DocumentRenderModel, spacingScale = 1, includeTrailingSpacing = true, opensPage = false): DocBlock[] {
   const { theme, typography } = model;
   const frame = theme.layout.pageFrame;
-  const title = sectionTitle(section, model);
+  const title = sectionTitle(section, model, opensPage);
   const marker = listMarkerText(model.listFormatting.outline, section.index);
   if (theme.collection === "professional") {
     // Sample-based documents stay in one readable column; variants only tune
@@ -436,18 +657,18 @@ function wrapSection(section: DocumentRenderSection, content: DocBlock[], model:
   return [title, ...content, spacer(Math.round((frame === "modular-grid" ? 80 : 120) * spacingScale))];
 }
 
-function sectionTitle(section: DocumentRenderSection, model: DocumentRenderModel) {
+function sectionTitle(section: DocumentRenderSection, model: DocumentRenderModel, opensPage = false) {
   const { theme, typography } = model;
   const layout = theme.layout.sectionOpener;
   const primary = documentHex(theme.colors.primary);
   const accent = documentHex(theme.colors.accent);
   const onPrimary = documentHex(theme.colors.onPrimary);
-  const children: ParagraphChild[] = [new Bookmark({ id: section.id, children: [] })];
+  const children: ParagraphChild[] = [new Bookmark({ id: wordBookmark(model, section.id), children: [] })];
   const number = listMarkerText(model.listFormatting.outline, section.index);
   if (theme.collection === "professional") {
     const professionalSectionSize = Math.round(typography.headingSize * 2);
     children.push(new TextRun({ text: number + "   ", color: documentHex(theme.colors.primary), size: professionalSectionSize, font: typography.fontFamily }), new TextRun({ text: section.title, color: documentHex(theme.colors.primary), bold: true, size: professionalSectionSize, font: typography.headingFontFamily || typography.fontFamily }));
-    return new Paragraph({ style: "PolicyHeading", alignment: docxContentAlignment(model.theme.textAlignment), border: { bottom: border(documentHex(theme.colors.primary), 4) }, spacing: { before: 260, after: 180 }, children });
+    return new Paragraph({ style: "PolicyHeading", alignment: docxContentAlignment(model.theme.textAlignment), border: { bottom: border(documentHex(theme.colors.primary), 4) }, spacing: { before: opensPage ? 0 : 260, after: 180 }, children });
   }
   if (layout === "formal-ordinal") {
     children.push(new TextRun({ text: `${section.title.toUpperCase()}  -  ${number}`, bold: true, color: primary, size: Math.round(typography.headingSize * 2), characterSpacing: 45, font: typography.headingFontFamily || typography.fontFamily }));
@@ -745,7 +966,7 @@ function listParagraph(text: string, kind: "bullet" | "number", typography: Typo
 async function buildAcknowledgement(model: DocumentRenderModel): Promise<DocBlock[]> {
   const acknowledgement = model.acknowledgement!;
   const { theme, typography } = model;
-  const title = new Paragraph({ pageBreakBefore: theme.collection === "professional", alignment: docxContentAlignment(theme.textAlignment), spacing: { after: 180 }, children: [new Bookmark({ id: "acknowledgement", children: [] }), new TextRun({ text: acknowledgement.title, bold: true, italics: theme.layout.acknowledgement === "affidavit", color: documentHex(theme.colors.primary), size: 36, font: typography.headingFontFamily || typography.fontFamily })] });
+  const title = new Paragraph({ pageBreakBefore: theme.collection === "professional", alignment: docxContentAlignment(theme.textAlignment), spacing: { after: 180 }, children: [new Bookmark({ id: wordBookmark(model, "acknowledgement"), children: [] }), new TextRun({ text: acknowledgement.title, bold: true, italics: theme.layout.acknowledgement === "affidavit", color: documentHex(theme.colors.primary), size: 36, font: typography.headingFontFamily || typography.fontFamily })] });
   const statement = new Paragraph({ alignment: docxContentAlignment(theme.textAlignment), spacing: { after: 260, line: Math.round(typography.paragraphSize * typography.lineSpacing * 1.22 * 20), lineRule: LineRuleType.AT_LEAST }, children: [new TextRun({ text: acknowledgement.statement, size: Math.round(typography.paragraphSize * 2), font: typography.fontFamily })] });
   const kicker = new Paragraph({ spacing: { after: 100 }, children: [new TextRun({ text: "ACKNOWLEDGEMENT - FINAL PAGE", bold: true, color: documentHex(theme.colors.primary), size: 15, characterSpacing: 50, font: typography.fontFamily })] });
   const approval = acknowledgement.authorApproval
@@ -792,22 +1013,26 @@ function acknowledgementFields(model: DocumentRenderModel, availableWidth: numbe
   return fixedTable(rows, [half, half]);
 }
 
-function buildHeader(model: DocumentRenderModel, logo: LogoImage, alignment: typeof AlignmentType[keyof typeof AlignmentType]) {
+function buildHeader(model: DocumentRenderModel, logo: LogoImage, alignment: typeof AlignmentType[keyof typeof AlignmentType], frames: Paragraph[] = []) {
   const { theme, typography } = model;
   const children: ParagraphChild[] = [];
   const brand = getRunningHeaderBrand({ name: model.cover.companyName, companyLogo: model.cover.logo });
   if (brand.kind === "logo" && logo) {
-    const logoFit = runningLogoFit(theme.logoScale);
-    const scale = Math.min(1, logoFit.widthPx / logo.width, logoFit.heightPx / logo.height);
-    children.push(new ImageRun({ data: logo.data, type: logo.type, transformation: { width: Math.max(1, Math.round(logo.width * scale)), height: Math.max(1, Math.round(logo.height * scale)) }, altText: drawingAltText(`${model.cover.companyName} logo`) }));
+    children.push(new ImageRun({ data: logo.data, type: logo.type, transformation: runningLogoPixels(logo, theme), altText: drawingAltText(`${model.cover.companyName} logo`) }));
   } else if (brand.kind === "name") {
     children.push(new TextRun({ text: brand.text, bold: true, color: documentHex(theme.colors.muted), size: 14, characterSpacing: 20, font: typography.fontFamily }));
   }
-  return new Header({ children: [pageBackgroundParagraph(model), new Paragraph({
+  return new Header({ children: [pageBackgroundParagraph(model), ...frames, new Paragraph({
     alignment,
-    spacing: { after: 480 },
+    spacing: { after: HEADER_AFTER },
     children,
   })] });
+}
+
+/** The same contained rectangle the PDF engines draw (lib/running-logo.ts), in 96 dpi pixels. */
+function runningLogoPixels(logo: NonNullable<LogoImage>, theme: ResolvedDocumentThemeDefinition) {
+  const size = fitRunningLogo({ widthPx: logo.width, heightPx: logo.height, scalable: Boolean(logo.scalable) }, runningLogoFit(theme.logoScale));
+  return { width: Math.max(1, Math.round(size.widthMm * 96 / 25.4)), height: Math.max(1, Math.round(size.heightMm * 96 / 25.4)) };
 }
 
 function buildPageBackgroundHeader(model: DocumentRenderModel) {
@@ -1105,6 +1330,30 @@ async function loadSdgImages(numbers: number[]) {
     if (entry) images.set(entry[0], entry[1]);
   });
   return images;
+}
+
+/** The largest size that fits the box with the logo's proportions kept, without enlarging pixels. */
+function containedSize(logo: NonNullable<LogoImage>, maxWidth: number, maxHeight: number) {
+  const scale = Math.min(1, maxWidth / logo.width, maxHeight / logo.height);
+  return { width: Math.max(1, Math.round(logo.width * scale)), height: Math.max(1, Math.round(logo.height * scale)) };
+}
+
+/** The running-header logo: cropped to its artwork, then as a Word-ready PNG or JPEG. */
+async function runningLogoFromDataUrl(source?: string): Promise<LogoImage> {
+  const decoded = decodeLogoDataUrl(source);
+  if (!decoded) return null;
+  try {
+    const prepared = await prepareRunningLogo(decoded);
+    if (prepared.mime === "image/png" || prepared.mime === "image/jpeg") {
+      return { data: prepared.content, type: prepared.mime === "image/png" ? "png" : "jpg", width: prepared.widthPx || 106, height: prepared.heightPx || 30 };
+    }
+    // Vector and WebP logos become a PNG; SVG is rendered at 4x so it stays sharp at the 46 mm box.
+    const converted = await sharp(prepared.content, prepared.scalable ? { density: 288 } : {}).png().toBuffer();
+    const { width, height } = await sharp(converted).metadata();
+    return { data: converted, type: "png", width: width || 106, height: height || 30, scalable: prepared.scalable };
+  } catch {
+    return logoFromDataUrl(source);
+  }
 }
 
 async function logoFromDataUrl(source?: string): Promise<LogoImage> {

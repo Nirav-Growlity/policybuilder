@@ -205,6 +205,16 @@ test("standard cover shows the company logo instead of the company name", () => 
   assert.doesNotMatch(printDocument, /COVER-DOC-771|COVER-DATE-772|COVER-REV-773|COVER-REVIEW-774/);
 });
 
+test("the PDF export's prepared logo replaces the upload on the standard cover only", () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  policy.coverComposition = undefined;
+  policy.aiCoverComposition = undefined;
+  policy.company.companyLogo = "data:image/png;base64,upload";
+  const cover = (props: { coverLogo?: string }) => renderToStaticMarkup(React.createElement(PolicyPreview, { policy, ...props })).match(/<img[^>]*policy-cover-logo[^>]*>/)![0];
+  assert.match(cover({ coverLogo: "data:image/png;base64,cropped" }), /src="data:image\/png;base64,cropped"/);
+  assert.match(cover({}), /src="data:image\/png;base64,upload"/);
+});
+
 test("saved custom covers render only the company brand and policy title", () => {
   const policy = templatePreviewPolicy("standard-pack", "environmental");
   policy.company.companyLogo = "";
@@ -665,4 +675,24 @@ test("quantitative numbers match area-heading typography and primary color in sc
   } finally {
     await browser.close();
   }
+});
+
+test("contents page slots stay empty and hidden in the live preview, and every entry has a link target", () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  policy.showTableOfContents = true;
+  policy.showAcknowledgement = true;
+  const markup = renderToStaticMarkup(React.createElement(PolicyPreview, { policy }));
+  const targets = [...markup.matchAll(/<small class="toc-page" data-toc-page="([^"]+)"><\/small>/g)].map((match) => match[1]);
+  assert.ok(targets.includes("standard-scope") && targets.at(-1) === "acknowledgement", targets.join(", "));
+  for (const id of targets) assert.ok(markup.includes(`href="#${id}"`) && markup.includes(`id="${id}"`), `${id} has no link target`);
+  assert.match(markup, /\.professional-toc \.toc-page \{ display: none; \}/);
+});
+
+test("the preview running logo uses the same 46 x 12 mm box as the exports", () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  policy.company.companyLogo = "data:image/png;base64,logo";
+  const markup = renderToStaticMarkup(React.createElement(PolicyPreview, { policy }));
+  assert.match(markup, /--doc-running-logo-width:174px/);
+  assert.match(markup, /--doc-running-logo-height:45px/);
+  assert.match(markup, /\.policy-running-header-brand img \{[^}]*max-width: var\(--doc-running-logo-width\); max-height: var\(--doc-running-logo-height\)/);
 });

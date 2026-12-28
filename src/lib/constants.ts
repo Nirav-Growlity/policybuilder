@@ -112,6 +112,25 @@ export const SDG_DATA: { n: number; label: string; c: string }[] = [
   { n: 17, label: "Partnerships", c: "#19486A" },
 ];
 
+/**
+ * The only goals AI suggests for an environmental policy. Manual selection is not limited by this.
+ * The prompt, the seed references, the server result and the builder all read this one list.
+ */
+export const ENVIRONMENTAL_SDG_SUGGESTIONS: readonly number[] = [3, 6, 7, 9, 11, 12, 13, 14, 15];
+
+/** The goals AI may suggest for a policy type, or null when it may suggest any. */
+export function sdgSuggestionLimit(policyType: PolicyType | undefined): readonly number[] | null {
+  return policyType === "environmental" ? ENVIRONMENTAL_SDG_SUGGESTIONS : null;
+}
+
+/** Keeps valid, distinct goals that AI may suggest for the policy type, in the order given. */
+export function limitSuggestedSdgs(policyType: PolicyType | undefined, goals: unknown): number[] {
+  if (!Array.isArray(goals)) return [];
+  const allowed = sdgSuggestionLimit(policyType);
+  const valid = goals.filter((goal): goal is number => typeof goal === "number" && Number.isInteger(goal) && goal >= 1 && goal <= 17);
+  return Array.from(new Set(allowed ? valid.filter((goal) => allowed.includes(goal)) : valid));
+}
+
 export const POLICY_TYPE_META = {
   id: "environmental" as const,
   label: "Environmental Policy",
@@ -132,6 +151,11 @@ export interface PolicyProfile {
   exportName: string;
   standards: string[];
   focusAreas: string[];
+  /**
+   * Topics a new policy starts with after `focusAreas`, as ordinary editable areas.
+   * They stay out of the sub-sector catalogs: a catalog label hides same-named areas teams typed by hand.
+   */
+  additionalTopics?: string[];
   responsibilities: Responsibility[];
   sdgs: number[];
   definitionLabel?: string;
@@ -203,6 +227,7 @@ export const POLICY_PROFILES: Record<PolicyType, PolicyProfile> = {
     accent: "#3b6d11", accentSoft: "#eef5e8", documentPrefix: "ETH", exportName: "Ethics-Policy",
     standards: ["ISO 37001", "UNGC", "BRSR", "SDGs"],
     focusAreas: ["Anti-Corruption & Anti-Bribery", "Conflicts of Interest", "Data Privacy & Confidentiality", "Gifts & Hospitality", "Whistleblowing & Speak-Up", "Regulatory Compliance", "Fair Competition & Antitrust", "Corporate Governance"],
+    additionalTopics: ["Do's and Don'ts", "Policy Violation"],
     responsibilities: ethicsResponsibilities, sdgs: [8, 10, 12, 16, 17], aiRole: "ethics policy documents",
   },
   "sustainable-procurement": {
@@ -210,12 +235,18 @@ export const POLICY_PROFILES: Record<PolicyType, PolicyProfile> = {
     accent: "#854f0b", accentSoft: "#faf3e0", documentPrefix: "SP", exportName: "Sustainable-Procurement-Policy",
     standards: ["ISO 20400", "EcoVadis", "UNGC", "BRSR", "SDGs"],
     focusAreas: ["Supplier Code of Conduct & Onboarding", "Supplier Due Diligence & Risk Assessment", "Environmental Requirements for Suppliers", "Ethical Sourcing & Anti-Corruption", "Labour & Human Rights in Supply Chain", "Supply Chain Transparency & Traceability", "Supplier Capacity Building & Training", "Monitoring, Auditing & Continuous Improvement"],
+    additionalTopics: ["General Targets"],
     responsibilities: procurementResponsibilities, sdgs: [8, 9, 12, 16, 17], aiRole: "sustainable procurement policy documents",
   },
 };
 
 export function getPolicyProfile(type: PolicyType): PolicyProfile {
   return POLICY_PROFILES[type];
+}
+
+/** The focus areas a new policy of this type starts with. */
+export function getStartingFocusAreas(profile: PolicyProfile): string[] {
+  return [...profile.focusAreas, ...(profile.additionalTopics ?? [])];
 }
 
 export function getPolicySteps(type: PolicyType): StepDef[] {

@@ -3,6 +3,7 @@ import { DEFAULT_TYPOGRAPHY } from "./typography";
 import { DEFAULT_DOCUMENT_THEME_ID, getDocumentTheme, resolveDocumentTemplateId, upgradeDocumentThemeId } from "./document-themes";
 import { visibleQualitativeEntries, visibleQuantitativeAreas } from "./focus-area-catalog";
 import { resolveRevisionHistory } from "./revision-history";
+import { reviewMechanismText } from "./review-dates";
 
 export const STANDARD_SECTIONS: { kind: StandardSectionKind; title: string }[] = [
   { kind: "preface", title: "Preface" },
@@ -94,7 +95,7 @@ export function sectionHasContent(policy: Policy, section: PolicySection) {
     case "sdg": return policy.sdgs.length > 0;
     case "responsibilities": return policy.responsibilities.length > 0;
     case "monitoring": return Boolean(policy.monitoring);
-    case "review": return Boolean(policy.reviewMechanism);
+    case "review": return Boolean(reviewMechanismText(policy));
     case "revision": return resolveRevisionHistory(
       policy.revisionHistory,
       policy.company.effectiveDate,

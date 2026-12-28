@@ -106,8 +106,10 @@
     else if h.position == "center" { 105mm - box-width / 2 }
     else { mm(h.insetMm) }
   if brand.kind == "logo" {
+    // The image keeps its aspect ratio and sits against the edge its position names.
+    let edge = if h.position == "right" { right } else if h.position == "center" { center } else { left }
     place(top + left, dx: x, dy: mm(h.logoTopMm) + header-drop,
-      box(width: box-width, height: mm(brand.heightMm), align(center + horizon, image(brand.image, width: box-width, height: mm(brand.heightMm), fit: "contain"))))
+      box(width: box-width, height: mm(brand.heightMm), align(edge + horizon, image(brand.image, width: mm(brand.fitWidthMm), height: mm(brand.fitHeightMm), fit: "contain"))))
   } else {
     // 8 px Arial, never hyphenated. Chromium centres the name block vertically (a flex
     // item); a two-line name, as in the sample company, has its first baseline 6.8 mm
@@ -116,8 +118,9 @@
     let line-box = 6pt * 1.15
     context {
       let natural = measure(name).width
-      let wrapped = if natural <= box-width { box(width: box-width, align(center, name)) }
-        else { box(width: box-width, par(justify: false, name)) }
+      // Like a logo, the name sits against the edge its position names.
+      let edge = if h.position == "right" { right } else if h.position == "center" { center } else { left }
+      let wrapped = box(width: box-width, align(edge, if natural <= box-width { name } else { par(justify: false, name) }))
       let lift = (measure(wrapped).height - 2 * line-box) / 2
       place(top + left, dx: x, dy: mm(h.logoTopMm) + 6.82mm - 6pt * 0.97 - lift, wrapped)
     }
@@ -243,11 +246,15 @@
 #let contents() = {
   let toc = m.toc
   // Titles keep the document alignment but are never hyphenated (they carry no soft hyphens in HTML).
+  // The page the section's heading is on: the number the footer prints there.
+  let page-of(e) = context counter(page).at(label("section-" + e.id)).first()
   let entry(e) = link(label("section-" + e.id), css(size: 10.5pt, fill: primary-dark, {
     set text(hyphenate: false)
-    grid(columns: (auto, 1fr), column-gutter: 5mm,
+    grid(columns: (auto, 1fr, auto), column-gutter: 5mm,
       text(fill: primary, number-type: "lining", number-width: "tabular", e.marker),
-      align(content-align, par(justify: justified, e.title)))
+      // Titles are short labels: justifying one that wraps spreads its words across the column.
+      align(content-align, par(justify: false, e.title)),
+      align(right, text(number-type: "lining", number-width: "tabular", page-of(e))))
   }))
   let body = {
     let heading-block = css(family: head-font, size: 17pt, line-height: 1.14, weight: "semibold", fill: primary, [Contents])
@@ -794,4 +801,7 @@
   }
   for (i, s) in m.sections.enumerate() { render-section(s, i == 0, i == m.sections.len() - 1) }
   if m.acknowledgement != none { acknowledgement() }
+  // Read back by render.ts: the physical page of each contents target, for the Word contents page.
+  let targets = m.sections.map(s => s.id) + if m.acknowledgement != none { ("acknowledgement",) } else { () }
+  context [#metadata(targets.map(id => (id, counter(page).at(label("section-" + id)).first()))) <policy-anchor-pages>]
 }

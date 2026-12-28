@@ -77,7 +77,11 @@ export function starterTemplateMeta(starter: StarterTemplate) {
 function createStarter(policyType: PolicyType, starterProfile: StarterProfile): StarterTemplate {
   const policyProfile = getPolicyProfile(policyType);
   const config = PROFILE_CONFIG[starterProfile];
-  const focusAreas = policyProfile.focusAreas.slice(0, Math.min(config.focusLimit, policyProfile.focusAreas.length));
+  // The extra topics follow the sliced list, so every starter keeps them whatever its focus limit.
+  const focusAreas = [
+    ...policyProfile.focusAreas.slice(0, Math.min(config.focusLimit, policyProfile.focusAreas.length)),
+    ...(policyProfile.additionalTopics ?? []),
+  ];
   const sections = starterSections(starterProfile, policyType === "living-wage");
   const policy = normalizePolicyStructure({
     policyType,

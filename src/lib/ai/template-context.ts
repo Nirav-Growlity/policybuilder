@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { POLICY_PROFILES } from "../constants";
+import { POLICY_PROFILES, limitSuggestedSdgs } from "../constants";
 import type { PolicyType } from "../types";
 import type { AIRequestType } from "./prompts";
 
@@ -129,7 +129,7 @@ function bestQuantitativeArea(value: unknown, areaName?: string): { area: string
   return areas[0];
 }
 
-function buildCandidate(template: SeedTemplate, requestType: AIRequestType, areaName?: string): ContextCandidate | undefined {
+function buildCandidate(template: SeedTemplate, policyType: PolicyType, requestType: AIRequestType, areaName?: string): ContextCandidate | undefined {
   const policy = template.policy;
   if (!policy) return undefined;
   const templateName = compactText(template.name, 180) || "Reference policy";
@@ -159,9 +159,8 @@ function buildCandidate(template: SeedTemplate, requestType: AIRequestType, area
       } : undefined;
     }
     case "sdg": {
-      const sdgs = Array.isArray(policy.sdgs)
-        ? policy.sdgs.filter((sdg): sdg is number => Number.isInteger(sdg) && Number(sdg) >= 1 && Number(sdg) <= 17).slice(0, 17)
-        : [];
+      // Seed policies may list goals the suggestion is not allowed to make, so they never reach the prompt.
+      const sdgs = limitSuggestedSdgs(policyType, policy.sdgs).slice(0, 17);
       return sdgs.length ? { score: 0, value: { ...base, sdgs } } : undefined;
     }
     case "responsibilities": {
@@ -268,7 +267,7 @@ export function buildTemplateContext({
   const matchingTemplates = readTemplates(seedDirectory)
     .filter((template) => template.policy?.policyType === policyType);
   const candidates = selectCandidates(matchingTemplates
-    .map((template) => buildCandidate(template, requestType, areaName))
+    .map((template) => buildCandidate(template, policyType, requestType, areaName))
     .filter((candidate): candidate is ContextCandidate => Boolean(candidate)), areaName);
 
   const preamble = `Reference templates scoped to ${profile.label} and the ${requestType} section only. Use them as drafting evidence; adapt language to the user's company and never copy template-specific company facts or targets without confirmation.\n`;

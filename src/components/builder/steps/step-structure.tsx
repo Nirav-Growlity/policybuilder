@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Eye, EyeOff, GripVertical, ChevronUp, ChevronDown, Plus, Trash2, X, ListTree, FileText, LockKeyhole, TriangleAlert } from "lucide-react";
 import { resolveRevisionHistory } from "@/lib/revision-history";
 import { StepRoot, authoring as ui } from "./authoring-ui";
+import { ReviewDateFields } from "./review-date-fields";
 
 const labelFor = (section: PolicySection) => section.kind === "custom" ? "Custom section" : section.kind.replaceAll("-", " ");
 const ease = [0.22, 1, 0.36, 1] as const;
@@ -21,14 +22,6 @@ const REVIEW_FREQUENCIES = ["Quarterly", "Half-Yearly", "Yearly", "Bi-Yearly"];
 export function StepStructure() {
   const { policy, updatePolicy } = useBuilder();
   const co = policy.company;
-  const lastReviewError =
-    co.effectiveDate && co.lastReviewDate && co.lastReviewDate < co.effectiveDate
-      ? "Cannot precede effective date"
-      : undefined;
-  const nextReviewError =
-    co.effectiveDate && co.reviewDate && co.reviewDate < co.effectiveDate
-      ? "Cannot precede effective date"
-      : undefined;
 
   const [selected, setSelected] = React.useState<string | null>(null);
   const [dragged, setDragged] = React.useState<string | null>(null);
@@ -180,31 +173,7 @@ export function StepStructure() {
                       ariaLabel="Effective date"
                     />
                   </Field>
-                  <Field label="Last review date" error={lastReviewError}>
-                    <DatePicker
-                      value={co.lastReviewDate || ""}
-                      minDate={co.effectiveDate || undefined}
-                      disabled={!co.effectiveDate}
-                      hasError={!!lastReviewError}
-                      onChange={(date) => updatePolicy((p) => ({
-                        company: { ...p.company, lastReviewDate: date },
-                        revisionHistory: resolveRevisionHistory(p.revisionHistory, p.company.effectiveDate, date, p.company.reviewFrequency),
-                      }))}
-                      placeholder="DD-MM-YYYY"
-                      ariaLabel="Last review date"
-                    />
-                  </Field>
-                  <Field label="Next review date" error={nextReviewError}>
-                    <DatePicker
-                      value={co.reviewDate || ""}
-                      minDate={co.effectiveDate || undefined}
-                      disabled={!co.effectiveDate}
-                      hasError={!!nextReviewError}
-                      onChange={(date) => updatePolicy((p) => ({ company: { ...p.company, reviewDate: date } }))}
-                      placeholder="DD-MM-YYYY"
-                      ariaLabel="Next review date"
-                    />
-                  </Field>
+                  <ReviewDateFields />
                   <Field label="Revision frequency">
                     <SelectMenu
                       size="compact"

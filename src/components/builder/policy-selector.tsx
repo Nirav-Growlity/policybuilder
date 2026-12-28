@@ -74,7 +74,7 @@ export function PolicySelector({ onSelect, onBack }: { onSelect: (type: PolicyTy
                     </span>
                     <span className="mt-auto w-full pt-5">
                       <span className="flex items-center justify-between border-t border-[var(--pc-divider)] pt-4">
-                        <span className="text-[12px] text-[var(--color-muted)]">{profile.focusAreas.length} focus areas</span>
+                        <span className="text-[12px] text-[var(--color-muted)]">{profile.focusAreas.length + (profile.additionalTopics?.length ?? 0)} focus areas</span>
                         <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--pc-primary)]">
                           Start
                           <ArrowRight size={14} aria-hidden="true" className="transition-transform duration-200 group-hover:translate-x-0.5" />

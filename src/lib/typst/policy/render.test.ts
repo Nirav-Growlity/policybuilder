@@ -4,7 +4,8 @@ import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { getCoverBindingValue } from "../../cover-composition";
 import { getDocumentThemePatch } from "../../document-themes";
 import { makeSamplePolicy } from "../../store";
-import { mapHyphenGlyphs, renderPolicyTypstPdf } from "./render";
+import { mapHyphenGlyphs, queryPolicyTypstPages, renderPolicyTypstPdf } from "./render";
+import { buildDocumentRenderModel } from "../../document-render-model";
 
 async function pageTexts(pdf: Buffer) {
   const doc = await getDocument({ data: new Uint8Array(pdf), verbosity: 0 }).promise;
@@ -82,4 +83,20 @@ test("Source Serif text draws with the optical size Chromium uses for its px siz
   // Body at 11 pt is 14.67 CSS px; the cover title (17 pt x 2.65) clamps to the axis maximum, 60.
   assert.ok(fonts.has("SourceSerif4Opsz14.67-Regular"), [...fonts].join(", "));
   assert.ok(fonts.has("SourceSerif4Opsz60-Bold"), [...fonts].join(", "));
+});
+
+test("the Typst page query and the contents page agree on where each section starts", async () => {
+  for (const template of ["standard-pack", "executive-brief", "controlled-manual"] as const) {
+    const policy = structuredClone(makeSamplePolicy());
+    Object.assign(policy, getDocumentThemePatch(template), { documentTheme: template, showTableOfContents: true, showAcknowledgement: true });
+    const model = buildDocumentRenderModel(policy);
+    const { anchors } = await queryPolicyTypstPages(policy);
+    assert.deepEqual(Object.keys(anchors), [...model.sections.map((section) => section.id), "acknowledgement"]);
+    const pages = await pageTexts(await renderPolicyTypstPdf(policy));
+    for (const [id, page] of Object.entries(anchors)) assert.ok(page > 2 && page <= pages.length, `${id} on page ${page} of ${pages.length}`);
+    // The contents page prints each entry followed by the same number.
+    const contents = pages[1].replace(/\s+/g, "");
+    for (const entry of model.tocEntries) assert.ok(contents.includes(`${entry.title}${anchors[entry.id]}`.replace(/\s+/g, "")), `${template}: ${entry.title} ${anchors[entry.id]}`);
+    assert.ok(contents.includes(`${model.acknowledgement!.title}${anchors.acknowledgement}`.replace(/\s+/g, "")), `${template}: acknowledgement`);
+  }
 });
