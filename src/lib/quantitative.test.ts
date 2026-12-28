@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { alignTargetYears, formatQuantitativeTargetSentence, getTargetYearMismatches, includeCurrentYear, isCompleteQuantitativeYear, normalizeQuantitativeTarget, syncQuantitativeAreas, syncTargetYear, targetHasNumericMeasure, targetRequiresPercentage, validateQuantitativeTarget } from "./quantitative";
+import { alignTargetYears, formatQuantitativeTargetSentence, getTargetYearMismatches, includeCurrentYear, isCompleteQuantitativeYear, normalizeQuantitativeTarget, reselectTargetYear, selectTargetYear, syncQuantitativeAreas, syncTargetYear, targetHasNumericMeasure, targetRequiresPercentage, validateQuantitativeTarget } from "./quantitative";
 
 test("new quantitative focus areas start without placeholder target rows", () => {
   const areas = syncQuantitativeAreas([], ["Supplier Code of Conduct", "Supplier Due Diligence"]);
@@ -236,4 +236,95 @@ test("amounts and the years of laws are not the target's own years", () => {
   assert.equal(syncTargetYear("Reduce to 2030 MT by 2030", "deadline", "2030", "2032"), "Reduce to 2030 MT by 2032");
   assert.equal(syncTargetYear("Save by 2030 man-hours by 2030", "deadline", "2030", "2032"), "Save by 2030 man-hours by 2032");
   assert.equal(formatQuantitativeTargetSentence({ target: "Comply 100% with the Environment Protection Act of 1986, by 2030", baseline: "2024", deadline: "2030", reportingFrequency: "Target period" }), "Comply 100% with the Environment Protection Act of 1986, by 2030, measured from the 2024 baseline.");
+});
+
+const dated = (target: string, baseline: string, deadline: string) => ({ target, baseline, deadline, reportingFrequency: "Target period" as const });
+
+test("the description takes the selected year even when it named a different one before", () => {
+  assert.equal(selectTargetYear(dated("Cut waste 20% by 2035.", "2022", "2032"), "deadline", "2030").target, "Cut waste 20% by 2030.");
+  // Choosing one year also brings the other into line.
+  const both = selectTargetYear(dated(WATER, "FY 2025-26", "FY 2033-34"), "deadline", "FY 2030-31");
+  assert.equal(both.deadline, "FY 2030-31");
+  assert.equal(both.target, WATER.replace("FY 2026-27", "FY 2025-26").replace("FY 2034-35", "FY 2030-31"));
+});
+
+test("a year after in, a month or a quarter follows the deadline", () => {
+  assert.equal(selectTargetYear(dated("Achieve 50% renewable power in FY 2030-31", "FY 2022-23", "FY 2028-29"), "deadline", "FY 2032-33").target, "Achieve 50% renewable power in FY 2032-33");
+  assert.equal(selectTargetYear(dated("Cut waste 20% by December 2030", "2022", "2030"), "deadline", "2032").target, "Cut waste 20% by December 2032");
+  assert.equal(selectTargetYear(dated("Cut waste 20% by 31 March 2031", "FY 2022-23", "FY 2030-31"), "deadline", "FY 2032-33").target, "Cut waste 20% by 31 March 2033");
+  assert.equal(selectTargetYear(dated("Publish 1 report by Q3 2026", "2022", "2026"), "deadline", "2028").target, "Publish 1 report by Q3 2028");
+});
+
+test("a calendar year that ends the selected fiscal year already agrees with it", () => {
+  const row = dated("Fill 50% of positions internally by 2030.", "FY 2022-23", "FY 2029-30");
+  assert.equal(alignTargetYears(row), row.target);
+  assert.equal(selectTargetYear(row, "deadline", "FY 2032-33").target, "Fill 50% of positions internally by 2033.");
+  assert.equal(alignTargetYears(dated("Fill 50% of positions internally by 2030.", "FY 2022-23", "FY 2030-31")), row.target);
+});
+
+test("a lone FY year is written in full when it changes", () => {
+  assert.equal(alignTargetYears(dated("Raise representation to 30% by FY 2027.", "FY 2023-24", "FY 2029-30")), "Raise representation to 30% by FY 2029-30.");
+  assert.equal(alignTargetYears(dated("Raise representation to 30% by FY 2030.", "FY 2023-24", "FY 2029-30")), "Raise representation to 30% by FY 2030.");
+});
+
+test("a start date is not rewritten as the baseline", () => {
+  for (const text of ["Conduct 1 assessment at all sites starting from year 2025.", "Attain 100% compliance by 2030, with 2 audits a year commencing from 2024.", "Run 1 drill per year from 2026 through 2030."]) {
+    assert.equal(alignTargetYears(dated(text, "2022", "2030")), text);
+  }
+});
+
+test("a baseline year in brackets or before a figure follows the dropdown", () => {
+  assert.equal(selectTargetYear(dated("Raise representation 30% by 2030, compared to the baseline year (2022).", "2022", "2030"), "baseline", "2023").target, "Raise representation 30% by 2030, compared to the baseline year (2023).");
+  assert.equal(selectTargetYear(dated("Join 3 programmes by 2030 as compared to baseline year 2024 at 0 programmes", "2024", "2030"), "baseline", "2023").target, "Join 3 programmes by 2030 as compared to baseline year 2023 at 0 programmes");
+});
+
+test("a missing year is read from the description, so matching never writes a default over it", () => {
+  const row = normalizeQuantitativeTarget({ target: "Cut waste 20% by FY 2034-35 from the FY 2021-22 baseline.", baseline: "", deadline: "[Target Year]" }, "FY");
+  assert.deepEqual([row.baseline, row.deadline], ["FY 2021-22", "FY 2034-35"]);
+  assert.equal(alignTargetYears(row), row.target);
+  const phrase = normalizeQuantitativeTarget({ target: "Run 1 programme a year from 2026 through 2030.", baseline: "2022", deadline: "per year from 2026 through 2030" }, "CY");
+  assert.equal(phrase.deadline, "2030");
+});
+
+test("no later than names the deadline", () => {
+  const row = dated("Achieve 50% renewable power no later than 2030", "2022", "2030");
+  assert.equal(alignTargetYears(row), row.target);
+  assert.equal(selectTargetYear(row, "deadline", "2032").target, "Achieve 50% renewable power no later than 2032");
+});
+
+test("facts and amounts are not rewritten", () => {
+  for (const text of ["Maintain zero fatalities since 2015", "Train more than 2000 by 2030", "Keep zero incidents, as recorded in 2024"]) {
+    assert.equal(alignTargetYears(dated(text, "2022", "2030")), text);
+    assert.equal(selectTargetYear(dated(text, "2022", "2030"), "baseline", "2023").target, text);
+  }
+  assert.equal(selectTargetYear(dated("Use 20% less than 2022 by 2030", "2022", "2030"), "baseline", "2023").target, "Use 20% less than 2023 by 2030");
+  assert.equal(selectTargetYear(dated("Cut waste 20% since 2022 by 2030", "2022", "2030"), "baseline", "2023").target, "Cut waste 20% since 2023 by 2030");
+});
+
+test("text put back after a year was chosen still takes the selected year", () => {
+  assert.equal(alignTargetYears(dated("Achieve 50% renewable power in FY 2030-31", "FY 2022-23", "FY 2032-33")), "Achieve 50% renewable power in FY 2032-33");
+});
+
+test("trying another year and going back restores an earlier milestone", () => {
+  const row = dated("Cut emissions 30% by FY 2027-28 and 50% by FY 2030-31", "FY 2022-23", "FY 2030-31");
+  const first = reselectTargetYear(row, "deadline", "FY 2027-28");
+  const second = reselectTargetYear(first.row, "deadline", "FY 2030-31", first.selection);
+  assert.deepEqual(second.row, row);
+  const third = reselectTargetYear(second.row, "deadline", "FY 2032-33", second.selection);
+  assert.equal(third.row.target, "Cut emissions 30% by FY 2027-28 and 50% by FY 2032-33");
+  // An edit in between starts again from the edited text.
+  const edited = { ...third.row, target: "Cut emissions 60% by FY 2032-33" };
+  assert.equal(reselectTargetYear(edited, "deadline", "FY 2034-35", third.selection).row.target, "Cut emissions 60% by FY 2034-35");
+});
+
+test("other ways of writing a year follow the dropdown", () => {
+  for (const [before, after] of [["by end-2030", "by end-2032"], ["by mid-2030", "by mid-2032"], ["by CY 2030", "by CY 2032"], ["by 31/03/2030", "by 31/03/2032"]]) {
+    assert.equal(selectTargetYear(dated(`Cut waste 20% ${before}`, "2022", "2030"), "deadline", "2032").target, `Cut waste 20% ${after}`);
+  }
+  assert.equal(selectTargetYear(dated("Cut waste 20% by 2030 (base: 2022)", "2022", "2030"), "baseline", "2023").target, "Cut waste 20% by 2030 (base: 2023)");
+});
+
+test("a deadline stored as a month is placed in the fiscal year it ends", () => {
+  assert.equal(normalizeQuantitativeTarget({ target: "Cut waste 20%", baseline: "FY 2022-23", deadline: "March 2031" }, "FY").deadline, "FY 2030-31");
+  assert.equal(normalizeQuantitativeTarget({ target: "Cut waste 20% by FY 2030-31", baseline: "FY 2022-23", deadline: "March 2031" }, "FY").deadline, "FY 2030-31");
 });

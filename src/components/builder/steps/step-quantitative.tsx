@@ -12,9 +12,10 @@ import type { AIResponse } from "@/lib/ai/prompts";
 import { FIELD_BREAK, ITEM_BREAK, useGenerationStreams } from "@/lib/ai/use-generation-streams";
 import { Composing, StreamField, StreamingItems, StreamingProse } from "@/components/ui/ai-stream";
 import type { TextReveal } from "@/lib/ai/text-reveal";
+import type { QuantitativeTarget } from "@/lib/types";
 import { parseRequestedCount, type AIEdit } from "@/lib/ai/prompts";
 import { EDIT_DONE } from "@/lib/ai/policy-edit";
-import { alignTargetYears, getQuantitativeYearOptions, getTargetYearMismatches, includeCurrentYear, isCompleteQuantitativeYear, normalizeQuantitativeTarget, REPORTING_FREQUENCY, syncQuantitativeAreas, syncTargetYear, TARGET_PERIOD, validateQuantitativeTarget } from "@/lib/quantitative";
+import { alignTargetYears, getQuantitativeYearOptions, includeCurrentYear, isCompleteQuantitativeYear, normalizeQuantitativeTarget, REPORTING_FREQUENCY, reselectTargetYear, syncQuantitativeAreas, TARGET_PERIOD, validateQuantitativeTarget, type YearSelection } from "@/lib/quantitative";
 import { Plus, Trash2, TriangleAlert } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useToast } from "@/components/ui/toast";
@@ -102,8 +103,26 @@ export function StepQuantitative() {
     });
   }, [areas, reportingPeriod, updatePolicy]);
 
+  // Rows saved before descriptions followed the dropdowns are brought into line once, when the step opens.
+  React.useEffect(() => {
+    let moved = 0;
+    updatePolicy((p) => {
+      const quantitative = p.quantitative.map((area) => ({
+        ...area,
+        targets: area.targets.map((row) => {
+          const target = alignTargetYears(row);
+          if (target === row.target) return row;
+          moved += 1;
+          return { ...row, target };
+        }),
+      }));
+      return moved ? { quantitative } : {};
+    });
+    if (moved) push(`Updated the years in ${moved} target description${moved === 1 ? "" : "s"} to match the selected years`, "info");
+  }, [push, updatePolicy]);
+
   const generatedTargets = (targets: GeneratedTarget[]) =>
-    targets.map(normalize);
+    targets.map(normalize).map((target) => ({ ...target, target: alignTargetYears(target) }));
 
   const generate = async (qi: number, customPrompt?: string) => {
     const area = policy.quantitative[qi]?.area;
@@ -188,29 +207,37 @@ export function StepQuantitative() {
     }));
   };
 
-  const updateCell = (qi: number, ti: number, field: "target" | "baseline" | "deadline", value: string) => {
+  const updateRow = (qi: number, ti: number, patch: Partial<QuantitativeTarget>) => {
     updatePolicy((p) => ({
-      quantitative: p.quantitative.map((q, i) => i === qi
-        ? {
-            ...q,
-            targets: q.targets.map((t, j) => {
-              if (j !== ti) return t;
-              // Moving a year also moves the same year written in the description.
-              return field === "target"
-                ? { ...t, target: value }
-                : { ...t, [field]: value, target: syncTargetYear(t.target, field, t[field], value) };
-            }),
-          }
-        : q),
+      quantitative: p.quantitative.map((q, i) => i === qi ? { ...q, targets: q.targets.map((t, j) => j === ti ? { ...t, ...patch } : t) } : q),
     }));
   };
 
-  const applySelectedYears = (qi: number, ti: number) => {
-    updatePolicy((p) => ({
-      quantitative: p.quantitative.map((q, i) => i === qi
-        ? { ...q, targets: q.targets.map((t, j) => j === ti ? { ...t, target: alignTargetYears(t) } : t) }
-        : q),
-    }));
+  /** The dropdowns decide the years, so choosing one also changes it in the description. */
+  const yearSelections = React.useRef(new Map<string, YearSelection>());
+  const chooseYear = (qi: number, ti: number, field: "baseline" | "deadline", value: string) => {
+    const current = policy.quantitative[qi]?.targets[ti];
+    if (!current) return;
+    const { row, selection } = reselectTargetYear(current, field, value, yearSelections.current.get(`${qi}-${ti}`));
+    yearSelections.current.set(`${qi}-${ti}`, selection);
+    updateRow(qi, ti, { baseline: row.baseline, deadline: row.deadline, target: row.target });
+  };
+
+  const editDescription = (qi: number, ti: number, event: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const row = policy.quantitative[qi]?.targets[ti];
+    const { value } = event.target;
+    // The spelling check writes its result back as a scripted event, from text read before the years were matched.
+    updateRow(qi, ti, { target: row && !event.nativeEvent.isTrusted ? alignTargetYears({ ...row, target: value }) : value });
+  };
+
+  /** After typing: a year in the description that differs from the dropdown is set back to the selected one. */
+  const finishTyping = (qi: number, ti: number) => {
+    const row = policy.quantitative[qi]?.targets[ti];
+    if (!row) return;
+    const target = alignTargetYears(row);
+    if (target === row.target) return;
+    updateRow(qi, ti, { target });
+    push("The description uses the selected years. To change a year, use the Baseline year or Deadline dropdown.", "info");
   };
 
   const updateReportingFrequency = (qi: number, ti: number, reportingFrequency: typeof REPORTING_FREQUENCY | typeof TARGET_PERIOD) => {
@@ -245,7 +272,7 @@ export function StepQuantitative() {
         },
       });
       const generated = r.targets?.[0];
-      const refined = generated && typeof generated.target === "string" && !signal.aborted ? normalize(generated) : null;
+      const refined = generated && typeof generated.target === "string" && !signal.aborted ? generatedTargets([generated])[0] : null;
       if (!refined) {
         // A stopped refinement is discarded: the years and basis may not have arrived yet.
         push(signal.aborted ? "AI edit stopped. The target was left unchanged." : "No refinement was generated", "info");
@@ -312,28 +339,20 @@ export function StepQuantitative() {
                 <tr key={ti} className={ui.tableRow}>
                   <td>{refineStream
                     ? <StreamingProse reveal={refineStream} label={`${q.area} target ${ti + 1}`} className={`${ui.cellText} ${ui.streamCell}`} fallback={<span className={ui.dimmed}>{target.target}</span>} />
-                    : <AutosizeTextarea value={target.target} onChange={(e) => updateCell(qi, ti, "target", e.target.value)} placeholder="e.g. Reduce specific energy consumption by 15%" aria-label={`${q.area} target ${ti + 1}`} className={`${ui.inline} ${ui.cellText}`} />}
+                    : <AutosizeTextarea value={target.target} onChange={(e) => editDescription(qi, ti, e)} onBlur={() => finishTyping(qi, ti)} placeholder="e.g. Reduce specific energy consumption by 15%" aria-label={`${q.area} target ${ti + 1}`} className={`${ui.inline} ${ui.cellText}`} />}
                     {(() => {
                       const issues = validateQuantitativeTarget(target);
-                      const mismatch = getTargetYearMismatches(target);
-                      if (!issues.length && !mismatch.baseline && !mismatch.deadline) return null;
-                      const written = mismatch.baseline && mismatch.deadline ? "baseline and deadline years" : mismatch.baseline ? "baseline year" : "deadline year";
+                      if (!issues.length) return null;
                       return (
                         <div className={ui.cellIssues}>
                           {issues.map((issue) => <p key={issue} className={ui.warning}><TriangleAlert size={13} aria-hidden="true" />{issue}</p>)}
-                          {(mismatch.baseline || mismatch.deadline) && (
-                            <>
-                              <p className={ui.warning}><TriangleAlert size={13} aria-hidden="true" />The description&apos;s {written} {mismatch.baseline && mismatch.deadline ? "differ from the selected years" : "differs from the selected year"}.</p>
-                              <div><Button variant="ghost" size="sm" onClick={() => applySelectedYears(qi, ti)}>Use selected years</Button></div>
-                            </>
-                          )}
                         </div>
                       );
                     })()}
                   </td>
                   <td><SelectMenu size="compact" value={target.reportingFrequency || TARGET_PERIOD} onValueChange={(value) => updateReportingFrequency(qi, ti, value as typeof REPORTING_FREQUENCY | typeof TARGET_PERIOD)} options={[{ value: TARGET_PERIOD, label: "Target period" }, { value: REPORTING_FREQUENCY, label: "Annually" }]} aria-label="Reporting target" className={ui.cellSelect} /></td>
-                  <td>{target.reportingFrequency === REPORTING_FREQUENCY ? <span className={ui.cellEmpty}>—</span> : <SelectMenu size="compact" value={target.baseline} onValueChange={(value) => updateCell(qi, ti, "baseline", value)} options={includeCurrentYear(yearOptions.baseline, target.baseline).map((year) => ({ value: year, label: year }))} placeholder="Year" searchable={false} aria-label="Baseline year" className={ui.cellSelect} />}</td>
-                  <td>{target.reportingFrequency === REPORTING_FREQUENCY ? <span className={ui.cellEmpty}>—</span> : <SelectMenu size="compact" value={target.deadline} onValueChange={(value) => updateCell(qi, ti, "deadline", value)} options={includeCurrentYear(yearOptions.deadline, target.deadline).map((year) => ({ value: year, label: year }))} placeholder="Year" searchable={false} aria-label="Deadline" className={ui.cellSelect} />}</td>
+                  <td>{target.reportingFrequency === REPORTING_FREQUENCY ? <span className={ui.cellEmpty}>—</span> : <SelectMenu size="compact" value={target.baseline} onValueChange={(value) => chooseYear(qi, ti, "baseline", value)} options={includeCurrentYear(yearOptions.baseline, target.baseline).map((year) => ({ value: year, label: year }))} placeholder="Year" searchable={false} aria-label="Baseline year" className={ui.cellSelect} />}</td>
+                  <td>{target.reportingFrequency === REPORTING_FREQUENCY ? <span className={ui.cellEmpty}>—</span> : <SelectMenu size="compact" value={target.deadline} onValueChange={(value) => chooseYear(qi, ti, "deadline", value)} options={includeCurrentYear(yearOptions.deadline, target.deadline).map((year) => ({ value: year, label: year }))} placeholder="Year" searchable={false} aria-label="Deadline" className={ui.cellSelect} />}</td>
                   <td><div className={ui.rowActions}><AIActionButton label="AI Write" variant="ghost" loading={Boolean(refineStream)} onGenerate={(prompt) => refineTarget(qi, ti, prompt)} onStop={() => streams.stop(`target-${qi}-${ti}`)} hasContent={Boolean(target.target.trim())} subject="target" onEdit={(action, instruction) => refineTarget(qi, ti, undefined, { action, instruction })} /><button type="button" onClick={() => removeRow(qi, ti)} className={ui.iconButton} data-tone="danger" aria-label="Remove row"><Trash2 size={15} /></button></div></td>
                 </tr>
                 );
