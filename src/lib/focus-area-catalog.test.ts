@@ -270,6 +270,41 @@ test("a corrected label drops a full stop the checker added and line breaks, and
   assert.equal(cleanCorrectedLabel("Energy", ""), "Energy");
 });
 
+test("a renamed area keeps its row, and joins what a removed area left under the new name", () => {
+  const policy = draftWith(["Water", "Energy"]);
+  policy.qualitative = { Waste: ["Sort waste."], Water: ["Cut water use."] };
+  const target = (text: string) => ({ target: text, baseline: "", deadline: "" });
+  policy.quantitative = [{ area: "Water", targets: [target("Water 10%.")] }, { area: "Energy", targets: [] }, { area: "Waste", targets: [target("Waste 5%.")] }];
+  const { patch, changed } = applyFocusAreaSpelling(policy, [{ id: "item-0", label: "Water" }], ["Waste"]);
+  assert.equal(changed, 1);
+  assert.deepEqual(patch.focusAreas, ["Waste", "Energy"]);
+  assert.deepEqual(patch.qualitative, { Waste: ["Sort waste.", "Cut water use."] });
+  assert.deepEqual(patch.quantitative?.map((area) => [area.area, area.targets.map((entry) => entry.target)]), [["Waste", ["Waste 5%.", "Water 10%."]], ["Energy", []]]);
+});
+
+test("in catalog mode a name another area has is refused, so no row disappears", () => {
+  const catalog = getFocusAreaCatalog(sourceSubSectors[0], "environmental")!;
+  const policy = initialPolicy("environmental");
+  policy.company = { ...policy.company, subCategory: sourceSubSectors[0] };
+  Object.assign(policy, withFocusAreaCatalogSelection(catalog, [catalog.areas[0].id], ["Noise", "Dust"]));
+  const dust = { id: "manual-1", label: "Dust" };
+  for (const name of ["noise", catalog.areas[1].label]) {
+    assert.deepEqual(applyFocusAreaSpelling(policy, [dust], [name]), { patch: {}, changed: 0, skipped: 1 });
+  }
+  const { patch } = applyFocusAreaSpelling(policy, [dust], ["Noise levels"]);
+  const selection = patch.focusAreaSelection;
+  assert.ok(selection?.mode === "catalog");
+  assert.deepEqual(selection.focusAreaItems?.map((item) => [item.id, item.label]), [["manual-0", "Noise"], ["manual-1", "Noise levels"]]);
+});
+
+test("a renamed default keeps its id, so its row is not rebuilt", () => {
+  const policy: ReturnType<typeof initialPolicy> = { ...initialPolicy(), focusAreas: ["Energy", "Water"], focusAreaSelection: undefined };
+  const { patch } = applyFocusAreaSpelling(policy, [{ id: "profile-0", label: "Energy" }], ["Energy use"]);
+  const selection = patch.focusAreaSelection;
+  assert.ok(selection?.mode === "custom");
+  assert.deepEqual(selection.focusAreaItems?.map((item) => [item.id, item.label]), [["profile-0", "Energy use"], ["profile-1", "Water"]]);
+});
+
 test("a space typed at the end of an area name leaves its objectives and targets attached", () => {
   const policy = { ...initialPolicy(), qualitative: { Water: ["We save water."] }, quantitative: [{ area: "Water", targets: [] }] };
   assert.deepEqual(renameAreaContent(policy, "Water", "Water "), {});

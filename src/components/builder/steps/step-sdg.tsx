@@ -7,28 +7,26 @@ import { SDG_DATA, limitSuggestedSdgs } from "@/lib/constants";
 import { Panel, Badge } from "@/components/ui/panel";
 import { AIActionButton } from "@/components/ui/ai-action-button";
 import { streamAI } from "@/lib/ai/client";
-import { ITEM_BREAK, useGenerationStreams } from "@/lib/ai/use-generation-streams";
+import { claimPolicySection } from "@/lib/ai/policy-writer";
+import { decodeGoals, encodeGoals, GOAL_PACE, suggestedGoals } from "@/lib/ai/policy-sections";
+import { useGenerationStreams } from "@/lib/ai/use-generation-streams";
+import { whileThisPolicyIsOpen } from "@/lib/policycraft-client-scope";
 import { useRevealText } from "@/components/ui/ai-stream";
 import { Check, Globe2, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useToast } from "@/components/ui/toast";
 import { StepRoot, authoring as ui } from "./authoring-ui";
+import { QueuedBadge, useSectionWriting } from "./section-writing";
 
 // The official UN goal icons, also used by the document preview.
 const sdgIcon = (goal: number) => `/E SDG Icons WEB/E-WEB-Goal-${String(goal).padStart(2, "0")}.png`;
-
-const isGoal = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 17;
-// Suggested goals stream through a paced reveal as two-digit codes, so they light up one at a time
-// at an even rhythm (about one every 200ms) however quickly the model names them.
-const GOAL_PACE = { charsPerSecond: 15, catchUpMs: Infinity };
-const encodeGoals = (goals: unknown[] = []) => goals.filter(isGoal).map((n) => String(n).padStart(2, "0")).join(ITEM_BREAK);
-const decodeGoals = (text: string) => text.split(ITEM_BREAK).filter((code) => code.length === 2).map(Number);
 
 export function StepSDG() {
   const { policy, updatePolicy } = useBuilder();
   const { push } = useToast();
   const streams = useGenerationStreams();
-  const reveal = streams.reveal("sdg");
+  const writing = useSectionWriting(streams);
+  const reveal = writing.reveal("sdg", "sdg");
   const streamed = useRevealText(reveal);
   const suggesting = Boolean(reveal);
   // While goals stream in they replace the current selection on screen; the policy changes once at the end.
@@ -44,18 +42,20 @@ export function StepSDG() {
   };
 
   const generate = async (customPrompt?: string) => {
+    const release = claimPolicySection("sdg");
     const { reveal, signal } = streams.start("sdg", GOAL_PACE);
+    const isOpen = whileThisPolicyIsOpen();
     try {
       // The server streams the model's raw text, so partials are held to the policy type's goals here too.
-      const allowed = (goals: unknown) => limitSuggestedSdgs(policy.policyType, goals);
       const r = await streamAI({ type: "sdg", policy, customPrompt }, {
         signal,
-        onPartial: (partial) => reveal.set(encodeGoals(allowed(partial.sdgs))),
+        onPartial: (partial) => reveal.set(encodeGoals(limitSuggestedSdgs(policy.policyType, partial.sdgs))),
       });
-      const suggested = Array.from(new Set((r.sdgs ?? []).filter(isGoal)));
-      const sdgs = allowed(suggested);
+      if (!isOpen()) return;
+      const { named: suggested, goals: sdgs } = suggestedGoals(r.sdgs, policy.policyType);
       if (sdgs.length) {
         await reveal.finish(encodeGoals(sdgs));
+        if (!isOpen()) return;
         updatePolicy(() => ({ sdgs: [...sdgs].sort((a, b) => a - b) }));
         push(signal.aborted ? `Stopped with ${sdgs.length} goal${sdgs.length === 1 ? "" : "s"} suggested` : "SDGs suggested", signal.aborted ? "info" : "success");
       } else if (suggested.length) {
@@ -64,8 +64,9 @@ export function StepSDG() {
         push("Stopped before any goals were suggested", "info");
       }
     } catch {
-      push("AI generation failed", "error");
+      if (isOpen()) push("AI generation failed", "error");
     } finally {
+      release();
       streams.end("sdg", reveal);
     }
   };
@@ -73,16 +74,18 @@ export function StepSDG() {
   return (
     <StepRoot>
       <Panel
+        id="section-sdg"
         title="UN Sustainable Development Goals alignment"
         icon={<Globe2 size={17} strokeWidth={1.8} />}
         actions={
           <>
+            {writing.queued("sdg") ? <QueuedBadge /> : null}
             <Badge variant="muted">{goals.length} selected</Badge>
             <AIActionButton
               label="AI Suggest"
               loading={suggesting}
               onGenerate={generate}
-              onStop={() => streams.stop("sdg")}
+              onStop={() => writing.stop("sdg", "sdg")}
             />
           </>
         }

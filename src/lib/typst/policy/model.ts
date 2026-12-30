@@ -2,20 +2,20 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
-import { getCoverBindingValue } from "../../cover-composition";
-import { resolveCoverTextLayout } from "../../cover-renderer";
-import { renderCoverRaster } from "../../cover-raster";
+import { COVER_HEIGHT_MM, COVER_SOFT_SHADOW, COVER_WIDTH_MM, coverTextValue } from "../../cover-composition";
+import { coverElementAreaMm, coverFallbackFont, coverFontRuns, coverHighlightBands, coverLineGradientEm, resolveCoverTextLayout, type CoverArea, type CoverTextLayout } from "../../cover-renderer";
+import { renderCoverLayers, renderCoverRaster } from "../../cover-raster";
 import { getPolicyProfile } from "../../constants";
-import { runningLogoFit, tableLabelAlignment } from "../../document-themes";
+import { runningLogoFit, tableLabelAlignment, tableLineColor } from "../../document-themes";
 import { buildDocumentRenderModel, getRunningHeaderBrand, type AuthorApprovalRenderData, type DocumentRenderModel, type DocumentRenderSection } from "../../document-render-model";
 import { typesetProse } from "../../hyphenation";
 import { listMarkerText } from "../../list-formatting";
 import { pageBorderContentInsetMm, pageFooterVerticalShiftMm, pageHeaderLogoTopMm, pageHeaderMarginMm, pageMarginMm } from "../../page-geometry";
-import { fitRunningLogo, prepareRunningLogo } from "../../running-logo";
+import { fitRunningLogo, prepareRunningLogo, withTrimmedCoverLogos } from "../../running-logo";
 import { formatQuantitativeTargetSentence, groupQuantitativeTargets } from "../../quantitative";
-import type { CoverTextElement, ListMarkerStyle, Policy, RichTextBlock, ThemeBackground } from "../../types";
+import type { CoverComposition, CoverElement, CoverTextElement, ListMarkerStyle, Policy, RichTextBlock, ThemeBackground } from "../../types";
 import type { ManualAsset } from "../compile";
-import { fontLineMetrics, typstFontFamily } from "../fonts";
+import { cssLineMetrics, typstFontFamily } from "../fonts";
 import { TYPST_OPTICAL_SIZES } from "../typst-font-set";
 import { decodeDataUrl, toTypstImage, type LoadedImage } from "../images";
 
@@ -44,8 +44,36 @@ export type TypstCoverText = {
   x: number; y: number; width: number; height: number; rotation: number; opacity: number;
   lines: string[]; font: string; size: number; color: string; bold: boolean; italic: boolean; underline: boolean;
   align: CoverTextElement["align"]; lineHeight: number; letterSpacing: number;
+  /** Space above the first line, from the vertical alignment. */
+  offset: number;
+  /** Text of covers that are not authored is cut off at its box, as it always was. */
+  clip: boolean;
   /** AI covers draw a thin dark outline behind light titles, as the Word export does. */
   outline: boolean;
+  /** Font of the characters `font` lacks. Set when the text has such characters. */
+  fallback?: string;
+  /** How the letters of authored text are painted. `start` and `end` are the gradient's, in em from the top of each line. */
+  lettering?: { gradient: { from: string; to: string; start: number; end: number } | null; stroke: { color: string; widthPt: number } | null; hollow: boolean };
+  /** Highlight bands and shadow of authored text, in mm from its corner. */
+  under?: {
+    area: CoverArea;
+    bands: (CoverArea & { radius: number })[];
+    highlight: string | null;
+    shadow: { x: number; y: number; blur: number; color: string; opacity: number }[];
+    /** The picture of all this, which render.ts fills in: it needs the outlines of the letters. */
+    image?: string;
+  };
+};
+
+/**
+ * Part of a cover in stacking order: a picture of the layers without text, then
+ * the text above it. Text stays live, so a picture above text needs its own run.
+ */
+export type TypstCoverRun = {
+  image: (CoverArea & { path: string }) | null;
+  texts: TypstCoverText[];
+  /** Text outlines drawn as vector shapes under the run's text; render.ts fills this in with a first Typst pass. */
+  outline: { image: string; widthPt: number; heightPt: number } | null;
 };
 
 /**
@@ -78,18 +106,16 @@ export type PolicyTypstModel = {
     variant: string;
     layout: Pick<DocumentRenderModel["theme"]["layout"], "toc" | "pageFrame" | "sectionOpener" | "dataLayout" | "acknowledgement" | "imageTreatment">;
     colors: DocumentRenderModel["theme"]["colors"];
+    /** Every table line: the chosen table border colour, or `colors.line`. */
+    tableLine: string;
     densityFactor: number;
     alignment: DocumentRenderModel["theme"]["textAlignment"];
     tableLabelAlignment: DocumentRenderModel["theme"]["textAlignment"];
   };
   typography: { body: string; heading: string; headingSize: number; subheadingSize: number; paragraphSize: number; lineSpacing: number };
   cover:
-    | { kind: "standard"; brand: Brand; title: string; feature: { image: string; focal: { x: number; y: number }; treatment: string } | null }
-    | {
-      kind: "composition"; image: string; texts: TypstCoverText[];
-      /** Text outlines drawn as vector shapes under the text; render.ts fills this in with a first Typst pass. */
-      outline: { image: string; widthPt: number; heightPt: number } | null;
-    };
+    | { kind: "standard"; brand: Brand; title: string; details: string[]; feature: { image: string; focal: { x: number; y: number }; treatment: string } | null }
+    | { kind: "composition"; runs: TypstCoverRun[] };
   toc: { marker: Marker; entries: { id: string; marker: string; title: string }[] } | null;
   sectionFeature: { image: string; focal: { x: number; y: number } } | null;
   sections: TypstSection[];
@@ -143,20 +169,80 @@ function preparedImage<T>(content: Buffer, settings: unknown, prepare: () => Pro
   return prepared;
 }
 
-// The cover raster depends only on the composition and the logo, so palette,
-// border or typography edits never redraw it.
-const coverCache = new Map<string, Promise<Buffer>>();
-function coverRaster(policy: Policy, composition: NonNullable<DocumentRenderModel["cover"]["composition"]>): Promise<Buffer> {
-  const key = createHash("sha1").update(JSON.stringify([composition, policy.company.companyLogo || ""])).digest("hex");
-  let raster = coverCache.get(key);
-  if (!raster) {
-    // The page is opaque, so JPEG keeps a photo cover small without visible loss at print size.
-    raster = renderCoverRaster(policy, composition, { includeElements: true, includeText: false }).then((cover) => cover.jpeg({ quality: 90 }).toBuffer());
-    raster.catch(() => coverCache.delete(key));
-    coverCache.set(key, raster);
-    while (coverCache.size > 8) coverCache.delete(coverCache.keys().next().value!);
+// The cover pictures depend only on the layers they show and the logo, so
+// palette, border, typography and cover wording edits never redraw them.
+const coverCache = new Map<string, Promise<CoverPicture | null>>();
+type CoverPicture = CoverArea & { content: Buffer };
+
+function coverPicture(key: unknown, draw: () => Promise<CoverPicture | null>): Promise<CoverPicture | null> {
+  const hash = createHash("sha1").update(JSON.stringify(key)).digest("hex");
+  let picture = coverCache.get(hash);
+  if (!picture) {
+    picture = draw();
+    picture.catch(() => coverCache.delete(hash));
+    coverCache.set(hash, picture);
+    while (coverCache.size > 12) coverCache.delete(coverCache.keys().next().value!);
   }
-  return raster;
+  return picture;
+}
+
+function coverText(policy: Policy, composition: CoverComposition, element: CoverTextElement, bodyFont: string): TypstCoverText {
+  const layout = resolveCoverTextLayout(coverTextValue(policy, element), element, composition);
+  const { presentation } = layout;
+  return {
+    x: element.x, y: element.y, width: element.width, height: composition.authored ? Math.max(element.height, layout.contentHeightMm) : element.height,
+    rotation: element.rotation, opacity: element.opacity, offset: layout.offsetMm, clip: !composition.authored,
+    lines: layout.lines, font: typstFontFamily(presentation.fontFamily, bodyFont), size: presentation.fontSize,
+    color: presentation.color, bold: presentation.bold, italic: element.italic, underline: element.underline,
+    align: element.align, lineHeight: element.lineHeight, letterSpacing: presentation.letterSpacing,
+    outline: Boolean(presentation.textShadow) && !composition.authored,
+    ...(composition.authored ? coverLettering(element, layout) : {}),
+  };
+}
+
+const MM_PER_CSS_PX = 25.4 / 96;
+
+function coverLettering(element: CoverTextElement, layout: CoverTextLayout): Pick<TypstCoverText, "fallback" | "lettering" | "under"> {
+  const { gradient, outline, hollow, offsetShadow, highlight, textShadow, fontFamily } = layout.presentation;
+  const bands = coverHighlightBands(element, layout);
+  const shadow = offsetShadow ? [{ x: offsetShadow.x, y: offsetShadow.y, blur: 0, color: offsetShadow.color, opacity: 1 }]
+    : textShadow ? COVER_SOFT_SHADOW.map(({ y, blur, opacity }) => ({ x: 0, y: y * MM_PER_CSS_PX, blur: blur * MM_PER_CSS_PX, color: "#000000", opacity }))
+    : [];
+  return {
+    ...(layout.lines.some((line) => coverFontRuns(line, fontFamily).some((run) => run.missing)) ? { fallback: coverFallbackFont(fontFamily) } : {}),
+    ...(gradient || outline ? { lettering: { gradient: gradient ? { ...gradient, ...coverLineGradientEm(element) } : null, stroke: outline ? { color: outline.color, widthPt: outline.width } : null, hollow: Boolean(hollow) } } : {}),
+    ...(bands.length || shadow.length ? { under: { area: coverElementAreaMm({ ...element, x: 0, y: 0, rotation: 0 }, layout.contentHeightMm), bands, highlight: highlight?.color ?? null, shadow } } : {}),
+  };
+}
+
+const overlaps = (a: CoverArea, b: CoverArea) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
+/**
+ * Splits the layers into as few runs as keep the stacking order: within a run
+ * the pictures lie under the text, so a layer only moves up a run when it
+ * overlaps something it has to cover.
+ */
+export function coverLayerRuns(policy: Policy, composition: CoverComposition): { pictures: CoverElement[]; texts: CoverTextElement[] }[] {
+  const layers = composition.elements.filter((element) => element.visible).sort((left, right) => left.zIndex - right.zIndex);
+  const runs: { pictures: CoverElement[]; texts: CoverTextElement[] }[] = [{ pictures: [], texts: [] }];
+  const placed: { run: number; text: boolean; area: CoverArea }[] = [];
+  for (const element of layers) {
+    const layout = element.type === "text" ? resolveCoverTextLayout(coverTextValue(policy, element), element, composition) : null;
+    const area = coverElementAreaMm(element, composition.authored ? layout?.contentHeightMm : undefined);
+    let run = 0;
+    // Older covers have always printed every picture under the text.
+    if (composition.authored) {
+      for (const below of placed) {
+        if (below.run + 1 <= run || !overlaps(below.area, area)) continue;
+        run = Math.max(run, below.text && !layout ? below.run + 1 : below.run);
+      }
+    }
+    while (runs.length <= run) runs.push({ pictures: [], texts: [] });
+    if (element.type === "text") runs[run].texts.push(element);
+    else runs[run].pictures.push(element);
+    placed.push({ run, text: element.type === "text", area });
+  }
+  return runs;
 }
 
 // The simplified cover's feature figure: full content width, 52 mm tall, the
@@ -251,12 +337,6 @@ function customBlock(block: RichTextBlock): Extract<TypstSectionContent, { type:
   return { type: block.type === "bullets" ? "ul" : "ol", items: paragraphs(block.text) };
 }
 
-/** Chromium sizes line boxes from the OS/2 typo metrics when a font asks for them, else from the Windows metrics. */
-function cssLineMetrics(family: string) {
-  const metrics = fontLineMetrics(family);
-  return metrics.useTypo ? { ascent: metrics.typoAscent, descent: metrics.typoDescent } : { ascent: metrics.winAscent, descent: metrics.winDescent };
-}
-
 /** Running header and footer furniture print in Arial, which Typst draws with its stand-in. */
 export const FURNITURE_FONT = "Arimo";
 
@@ -279,7 +359,8 @@ function breakableNumberHyphens<T>(value: T): T {
  * private cover assets are already data URLs (see resolveCoverAssets).
  * The signature is never cached: it only lives in the returned assets.
  */
-export async function preparePolicyTypstRender(policy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<PreparedPolicyRender> {
+export async function preparePolicyTypstRender(savedPolicy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<PreparedPolicyRender> {
+  const policy = await withTrimmedCoverLogos(savedPolicy);
   const model = buildDocumentRenderModel(policy, authorApproval);
   const { theme, typography } = model;
   const assets: ManualAsset[] = [];
@@ -318,22 +399,25 @@ export async function preparePolicyTypstRender(policy: Policy, authorApproval?: 
   let cover: PolicyTypstModel["cover"];
   const composition = model.cover.composition;
   if (composition) {
-    const image = addBuffer("cover.jpg", await coverRaster(policy, composition));
-    const texts = composition.elements
-      .filter((element): element is CoverTextElement => element.type === "text" && element.visible)
-      .sort((left, right) => left.zIndex - right.zIndex)
-      .map((element) => {
-        const value = element.content.kind === "binding" ? getCoverBindingValue(policy, element.content.binding) : element.content.text;
-        const layout = resolveCoverTextLayout(value, element, composition.sourceTemplateId);
-        return {
-          x: element.x, y: element.y, width: element.width, height: element.height, rotation: element.rotation, opacity: element.opacity,
-          lines: layout.lines, font: typstFontFamily(layout.presentation.fontFamily, bodyFont), size: layout.presentation.fontSize,
-          color: layout.presentation.color, bold: layout.presentation.bold, italic: element.italic, underline: element.underline,
-          align: element.align, lineHeight: element.lineHeight, letterSpacing: layout.presentation.letterSpacing,
-          outline: Boolean(layout.presentation.textShadow),
-        };
-      });
-    cover = { kind: "composition", image, texts, outline: null };
+    const page = { x: 0, y: 0, width: COVER_WIDTH_MM, height: COVER_HEIGHT_MM };
+    const logo = policy.company.companyLogo || "";
+    const runs = await Promise.all(coverLayerRuns(policy, composition).map(async ({ pictures, texts }, index): Promise<TypstCoverRun> => {
+      const picture = index === 0
+        // The page is opaque, so JPEG keeps a photo cover small without visible loss at print size.
+        ? await coverPicture([composition.background, composition.authored, pictures, logo], async () => ({
+          ...page, content: await (await renderCoverRaster(policy, composition, { includeElements: true, includeText: false, elements: pictures })).jpeg({ quality: 90 }).toBuffer(),
+        }))
+        : pictures.length ? await coverPicture([pictures, logo], async () => {
+          const layers = await renderCoverLayers(policy, composition, pictures);
+          return layers && { x: layers.x, y: layers.y, width: layers.width, height: layers.height, content: layers.png };
+        }) : null;
+      return {
+        image: picture && { x: picture.x, y: picture.y, width: picture.width, height: picture.height, path: addBuffer(index === 0 ? "cover.jpg" : `cover-${index}.png`, picture.content) },
+        texts: texts.map((element) => coverText(policy, composition, element, bodyFont)),
+        outline: null,
+      };
+    }));
+    cover = { kind: "composition", runs };
   } else {
     const featureSource = model.featureImage?.placement === "cover" ? await loadImage(model.featureImage.dataUrl) : null;
     const feature = featureSource && model.featureImage
@@ -344,6 +428,7 @@ export async function preparePolicyTypstRender(policy: Policy, authorApproval?: 
       kind: "standard",
       brand,
       title: model.cover.policyLabel,
+      details: model.cover.details.map(({ text }) => text),
       feature: feature && model.featureImage ? { image: feature, focal: model.featureImage.focalPosition, treatment: theme.layout.imageTreatment } : null,
     };
   }
@@ -368,7 +453,7 @@ export async function preparePolicyTypstRender(policy: Policy, authorApproval?: 
     ? [...model.tocEntries, { id: "acknowledgement", index: model.tocEntries.length + 1, title: acknowledgement.title }]
     : model.tocEntries;
 
-  const families = new Set([bodyFont, headingFont, FURNITURE_FONT, ...(cover.kind === "composition" ? cover.texts.map((text) => text.font) : [])]);
+  const families = new Set([bodyFont, headingFont, FURNITURE_FONT, ...(cover.kind === "composition" ? cover.runs.flatMap((run) => run.texts.flatMap((text) => text.fallback ? [text.font, text.fallback] : [text.font])) : [])]);
 
   return {
     assets,
@@ -377,7 +462,7 @@ export async function preparePolicyTypstRender(policy: Policy, authorApproval?: 
     model: {
       meta: { title: getPolicyProfile(policy.policyType).label, author: policy.company.name || "" },
       fonts: Object.fromEntries([...families].map((family) => [family, cssLineMetrics(family)])),
-      opticalSizes: Object.fromEntries([...families].flatMap((family) => TYPST_OPTICAL_SIZES[family] ? [[family, TYPST_OPTICAL_SIZES[family]]] : [])),
+      opticalSizes: Object.fromEntries([...families].flatMap((family) => Object.hasOwn(TYPST_OPTICAL_SIZES, family) ? [[family, TYPST_OPTICAL_SIZES[family]]] : [])),
       page: {
         widthMm: 210, heightMm: 297, marginTopMm, marginXMm, marginBottomMm: marginXMm,
         background: theme.background,
@@ -400,6 +485,7 @@ export async function preparePolicyTypstRender(policy: Policy, authorApproval?: 
           dataLayout: theme.layout.dataLayout, acknowledgement: theme.layout.acknowledgement, imageTreatment: theme.layout.imageTreatment,
         },
         colors: theme.colors,
+        tableLine: tableLineColor(theme),
         densityFactor: theme.density === "compact" ? 0.82 : theme.density === "spacious" ? 1.18 : 1,
         alignment: theme.textAlignment,
         tableLabelAlignment: tableLabelAlignment(theme.textAlignment),

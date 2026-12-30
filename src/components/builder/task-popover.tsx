@@ -19,7 +19,7 @@ export function TaskPopover({ state, complete, percentage, children }: TaskPopov
   const value = state === "ready" ? `${Math.round(Math.max(0, Math.min(100, percentage)))}%` : state === "loading" ? "Loading" : "Unavailable";
   return (
     <Popover.Root>
-      <Popover.Trigger className={styles.trigger}>
+      <Popover.Trigger className={styles.trigger} data-task-chip="">
         <Icon size={15} aria-hidden="true" className={state === "loading" ? "animate-spin" : undefined} />
         <span>Task</span>
         <span className={styles.value}>{value}</span>

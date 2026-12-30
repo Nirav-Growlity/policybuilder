@@ -37,6 +37,7 @@
 /* ── Switch ─────────────────────────────────────────── */
 .switchRow { display: flex; min-height: 44px; align-items: center; justify-content: space-between; gap: 12px; }
 .switchRow > .rowLabel { cursor: pointer; }
+.switch:disabled { cursor: default; opacity: .5; }
 .switch { position: relative; display: flex; width: 40px; height: 24px; flex: none; align-items: center; justify-content: flex-start; border: 0; border-radius: 999px; background: var(--pc-control); cursor: pointer; padding: 3px; transition: background-color 200ms ease; }
 .switch[data-on] { justify-content: flex-end; background: var(--pc-primary); }
 .switchKnob { display: block; width: 18px; height: 18px; border-radius: 999px; background: #fff; box-shadow: 0 1px 3px rgb(15 23 42 / 30%); }
@@ -159,9 +160,10 @@
 .coverThumb:disabled { cursor: default; }
 .coverPreview { position: absolute; inset: 0; display: block; overflow: hidden; pointer-events: none; }
 .coverRing { position: absolute; inset: 0; border-radius: 10px; box-shadow: inset 0 0 0 2px var(--pc-brand); pointer-events: none; }
-.coverMeta { display: flex; min-height: 36px; align-items: center; justify-content: space-between; gap: 4px; padding-left: 2px; }
+.coverMeta { display: flex; min-height: 36px; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; padding-left: 2px; }
 .coverDate { overflow: hidden; color: var(--pc-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .coverCard[data-cover-selected="true"] .coverDate { color: var(--pc-selection-text); font-weight: 650; }
+.coverEdited { margin-left: 6px; color: var(--pc-text); font-weight: 600; }
 .coverSkeleton { display: block; aspect-ratio: 210 / 297; border-radius: 10px; background: linear-gradient(100deg, var(--pc-inset) 30%, color-mix(in srgb, var(--pc-inset) 40%, var(--pc-panel)) 50%, var(--pc-inset) 70%) 0 0 / 300% 100%; animation: shimmer 1.4s ease-in-out infinite; }
 
 /* ── Feature image ──────────────────────────────────── */
@@ -218,6 +220,9 @@
 :global(.pc-studio-pending) { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-radius: 10px; background: var(--pc-inset); padding: 8px 8px 8px 12px; }
 :global(.pc-studio-pending) p { margin: 0; color: var(--pc-muted); font-size: 12.5px; line-height: 1.4; }
 :global(.pc-studio-button-primary) { flex: none; min-height: 34px; border: 0; border-radius: 9px; background: var(--pc-primary); color: var(--pc-primary-text); cursor: pointer; font: 650 12.5px/1 var(--pc-font); padding: 0 12px; }
+:global(.pc-studio-button-secondary) { flex: none; min-height: 34px; border: 1px solid var(--pc-control); border-radius: 9px; background: var(--pc-panel); color: var(--pc-text); cursor: pointer; font: 600 12.5px/1 var(--pc-font); padding: 0 12px; }
+@media (hover: hover) and (pointer: fine) { :global(.pc-studio-button-secondary):hover { border-color: color-mix(in srgb, var(--pc-text) 40%, var(--pc-control)); } }
+@media (pointer: coarse) { :global(.pc-studio-button-secondary) { min-height: 40px; } }
 
 @keyframes shimmer { to { background-position: -150% 0; } }
 @keyframes sheen { from { background-position: 100% 0; } to { background-position: -60% 0; } }

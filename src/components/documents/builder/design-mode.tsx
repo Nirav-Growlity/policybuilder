@@ -28,7 +28,7 @@ const SECTIONS = [
 type SectionId = (typeof SECTIONS)[number]["id"];
 
 /** Where an AI cover is read from and written to; defaults to the open SOP manual. */
-export type AiCoverTarget = { orgId: number; manualId: string; getManual: () => object | null; applyCover: (cover: SopCover) => void };
+export type AiCoverTarget = { orgId: number; manualId: string; title: string; getManual: () => object | null; applyCover: (cover: SopCover) => void };
 
 /** The AI cover request the wizard leaves for the builder (`?cover=ai`), and Design's regenerate. */
 export function useAiCover(target?: AiCoverTarget) {
@@ -39,6 +39,14 @@ export function useAiCover(target?: AiCoverTarget) {
   const manualId = target?.manualId ?? actions?.manualId ?? "";
   const getManual = target?.getManual;
   const applyCover = target?.applyCover;
+  const sopTitle = useSopBuilder((state) => state.title);
+  const title = target?.title ?? sopTitle;
+  // The builder of another manual is another one, so this one is gone once the manual is left.
+  const open = React.useRef(true);
+  React.useEffect(() => {
+    open.current = true;
+    return () => { open.current = false; };
+  }, []);
   const generate = React.useCallback(async () => {
     const manual = getManual ? getManual() : useSopBuilder.getState().manual;
     if (!manual || !orgId || !manualId) return;
@@ -46,6 +54,11 @@ export function useAiCover(target?: AiCoverTarget) {
     try {
       const result = await generateSopAiCover(orgId, manualId, manual);
       if (result.status === "unavailable") { setState({ status: "unavailable" }); return; }
+      if (!open.current) {
+        const saved = Boolean(result.cover.libraryTemplateId);
+        push(saved ? `The new cover for “${title}” is ready. You left that document, so the cover is waiting there under Design, Cover.` : `The new cover for “${title}” could not be saved after you left that document. Generate it there again.`, saved ? "info" : "error", { duration: 15_000 });
+        return;
+      }
       if (applyCover) applyCover(result.cover);
       else useSopBuilder.getState().setManual((current) => ({ ...current, cover: result.cover }));
       setState({ status: "idle" });
@@ -53,7 +66,7 @@ export function useAiCover(target?: AiCoverTarget) {
     } catch (cause) {
       setState({ status: "error", message: cause instanceof Error ? cause.message : "Could not generate a cover." });
     }
-  }, [applyCover, getManual, manualId, orgId, push]);
+  }, [applyCover, getManual, manualId, orgId, push, title]);
   return { state, generate };
 }
 

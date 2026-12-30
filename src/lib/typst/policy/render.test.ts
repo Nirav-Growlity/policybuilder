@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
+import { NodeCompiler } from "@myriaddreamin/typst-ts-node-compiler";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { toAuthoredCover } from "../../authored-cover";
 import { getCoverBindingValue } from "../../cover-composition";
+import { applyCoverTextStyle } from "../../cover-text-styles";
 import { getDocumentThemePatch } from "../../document-themes";
 import { makeSamplePolicy } from "../../store";
 import { mapHyphenGlyphs, queryPolicyTypstPages, renderPolicyTypstPdf } from "./render";
@@ -99,4 +103,16 @@ test("the Typst page query and the contents page agree on where each section sta
     for (const entry of model.tocEntries) assert.ok(contents.includes(`${entry.title}${anchors[entry.id]}`.replace(/\s+/g, "")), `${template}: ${entry.title} ${anchors[entry.id]}`);
     assert.ok(contents.includes(`${model.acknowledgement!.title}${anchors.acknowledgement}`.replace(/\s+/g, "")), `${template}: acknowledgement`);
   }
+});
+
+test("fonts added while the server runs are used, not replaced by Typst's own serif", async () => {
+  const policy = structuredClone(makeSamplePolicy());
+  policy.activeCoverVariant = "manual";
+  policy.coverComposition = applyCoverTextStyle(policy, toAuthoredCover(policy), "poster");
+  // A compiler from before the fonts were there.
+  const shared = globalThis as { policyTypst?: { fonts: string; compiler: NodeCompiler } };
+  shared.policyTypst = { fonts: "", compiler: NodeCompiler.create({ workspace: join(process.cwd(), ".typst-workspace") }) };
+  const names = (await renderPolicyTypstPdf(policy)).toString("latin1").match(/\/FontName\s*\/[\w+-]+/g)!.join();
+  assert.match(names, /BebasNeue/);
+  assert.doesNotMatch(names, /Libertinus/);
 });

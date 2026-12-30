@@ -91,7 +91,7 @@ export function sectionHasContent(policy: Policy, section: PolicySection) {
     case "definitions": return Boolean(policy.definitions?.content);
     case "focus": return policy.focusAreas.some(Boolean);
     case "qualitative": return visibleQualitativeEntries(policy).some(([, items]) => items.length > 0);
-    case "quantitative": return visibleQuantitativeAreas(policy).some((q) => q.targets.some((t) => t.target));
+    case "quantitative": return visibleQuantitativeAreas(policy).some((q) => q.targets.some((t) => t.target.trim()));
     case "sdg": return policy.sdgs.length > 0;
     case "responsibilities": return policy.responsibilities.length > 0;
     case "monitoring": return Boolean(policy.monitoring);

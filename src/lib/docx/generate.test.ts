@@ -6,6 +6,7 @@ import sharp from "sharp";
 import { documentHex, DOCUMENT_THEMES, getPolicyDocumentTheme } from "../document-themes";
 import { pageFooterDistanceMm } from "../page-geometry";
 import { templatePreviewPolicy } from "../sample-policies";
+import type { Policy } from "../types";
 import { generateDocx } from "./generate";
 import { FONT_FAMILY_OPTIONS, pickerFontFamilies } from "../typography";
 import { fontFaceCssFor } from "../document-fonts";
@@ -264,7 +265,7 @@ test("except-cover Word borders use the native not-first-page display", async ()
   assert.match(border, /w:display="notFirstPage"/);
 });
 
-test("Word standard cover shows logo and policy title while keeping document details in the footer", async () => {
+test("Word standard cover shows the logo, the policy title and the two document lines", async () => {
   const policy = templatePreviewPolicy("standard-pack", "environmental");
   policy.coverComposition = undefined;
   policy.aiCoverComposition = undefined;
@@ -284,7 +285,8 @@ test("Word standard cover shows logo and policy title while keeping document det
 
   assert.match(document, /Environmental Policy/);
   assert.match(document, /Company logo/);
-  assert.doesNotMatch(cover, /Name Hidden By Logo|DOCUMENT NO\.|EFFECTIVE DATE|NEXT REVIEW|REVISION|FOOTER-DOC-991|FOOTER-DATE-992|FOOTER-REV-993|FOOTER-REVIEW-994/);
+  assert.doesNotMatch(cover, /Name Hidden By Logo|DOCUMENT NO\.|NEXT REVIEW|FOOTER-DOC-991|FOOTER-REVIEW-994/);
+  assert.match(cover, /Environmental Policy[\s\S]*Effective date: FOOTER-DATE-992[\s\S]*Revision no\.: FOOTER-REV-993/);
   assert.match(footer, /FOOTER-DOC-991/);
   assert.match(footer, /FOOTER-REVIEW-994/);
 });
@@ -496,6 +498,42 @@ test("custom cover keeps decorative layers but renders only logo and policy titl
   assert.doesNotMatch(document, /Hidden cover layer/, "hidden cover layers should not be exported");
 });
 
+test("an authored cover becomes separate Word layers in its own stacking order", async () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  const box = { rotation: 0, opacity: 1, visible: true, locked: false };
+  const text = { ...box, type: "text", fontFamily: "Arial", fontSize: 20, color: "#123456", bold: false, italic: false, underline: false, align: "left", lineHeight: 1, letterSpacing: 0 };
+  policy.coverComposition = {
+    schemaVersion: 1, authored: true, sourceTemplateId: "custom",
+    background: { color: "#FFFFFF", fit: "cover", focalPoint: { x: 50, y: 50 } },
+    elements: [
+      { ...text, id: "faded", x: 20, y: 20, width: 100, height: 30, zIndex: 5, opacity: 0.4, verticalAlign: "bottom", content: { kind: "literal", text: "Faded" } },
+      // The same number as the text below it: order in the list decides.
+      { ...box, id: "bleeding", type: "shape", shape: "rectangle", x: -20, y: 40, width: 100, height: 25.4, zIndex: 5, fill: "#336699", stroke: null, strokeWidth: 0, cornerRadius: 0 },
+      { ...text, id: "turned", x: 20, y: 100, width: 60, height: 20, rotation: -90, zIndex: 6, content: { kind: "literal", text: "Turned" } },
+    ],
+  } as unknown as Policy["coverComposition"];
+  const zip = await JSZip.loadAsync(await generateDocx(policy));
+  const document = await zip.file("word/document.xml")!.async("string");
+
+  const faded = document.match(/<v:shape[^>]*id="cover-text-faded"[\s\S]*?<\/v:shape>/)?.[0] ?? "";
+  // Every second number: the one below a text is for its highlight band.
+  assert.match(faded, /z-index:102;/);
+  assert.match(faded, /v-text-anchor:bottom/);
+  assert.match(faded, /<w14:alpha w14:val="60000"\/>/, "Word ignores a text box's own opacity");
+  assert.match(faded, /w:line="400" w:lineRule="exact"/, "lines are as tall as in the preview");
+
+  const shape = [...document.matchAll(/<wp:anchor[\s\S]*?<\/wp:anchor>/g)].map(([anchor]) => anchor).find((anchor) => anchor.includes("Cover shape")) ?? "";
+  assert.match(shape, /relativeHeight="104"/);
+  assert.match(shape, /<wp:positionH[^>]*><wp:posOffset>0</, "a bleeding shape is cropped to the page");
+  const media = await Promise.all(Object.keys(zip.files).filter((name) => /^word\/media\/.*\.png$/.test(name)).map(async (name) => sharp(await zip.file(name)!.async("nodebuffer")).metadata()));
+  // 80 mm of the shape is on the page, plus a pixel for its edge.
+  assert.ok(media.some(({ width = 0, height = 0 }) => Math.abs(width - 80 / 25.4 * 300) < 4 && Math.abs(height - 300) < 5), "shapes are drawn at 300 dpi");
+
+  const turned = document.match(/<wps:wsp[\s\S]*?<\/wps:wsp>/)?.[0] ?? "";
+  assert.match(turned, /rot="16200000"/, "VML would leave the letters upright");
+  assert.match(turned, />Turned</);
+});
+
 test("custom cover text boxes encode horizontal alignment in the VML textbox", async () => {
   const policy = templatePreviewPolicy("standard-pack", "sustainable-procurement");
   policy.coverComposition = {
@@ -537,6 +575,41 @@ test("custom cover text boxes encode horizontal alignment in the VML textbox", a
   assert.doesNotMatch(document, /<v:shape[^>]*style="[^"]*text-align:/, "VML shape style should not include text-align as it causes horizontal double-offset in Word");
   assert.match(document, /<v:textbox[^>]*style="[^"]*mso-fit-shape-to-text:f;v-text-anchor:top[^"]*"/, "Word must retain the saved box dimensions and top alignment");
   assert.match(document, /<w10:wrap type="none" anchorx="page" anchory="page"\/>/, "Word VML text boxes should not participate in document flow");
+});
+
+test("Word gives strokes that reach past their letter room at the sides", async () => {
+  const policy = templatePreviewPolicy("standard-pack", "ethics");
+  policy.activeCoverVariant = "manual";
+  policy.coverComposition = {
+    schemaVersion: 1, authored: true, sourceTemplateId: "custom",
+    background: { color: "#FFFFFF", fit: "cover", focalPoint: { x: 50, y: 50 } },
+    elements: [{ id: "title", type: "text", x: 20, y: 70, width: 100, height: 30, rotation: 0, opacity: 1, zIndex: 1, visible: true, locked: false, content: { kind: "literal", text: "Well" }, fontFamily: "Caveat", fontSize: 60, color: "#123456", bold: true, italic: false, underline: false, align: "left", lineHeight: 1, letterSpacing: 0 }],
+  };
+  const document = await (await JSZip.loadAsync(await generateDocx(policy))).file("word/document.xml")!.async("string");
+  const [, left, inset] = document.match(/margin-left:([\d.]+)pt[\s\S]*?<v:textbox inset="([\d.]+)pt/)!.map(Number);
+  assert.ok(inset > 10, `only ${inset} pt at the sides`);
+  assert.ok(Math.abs(left + inset - 20 * 72 / 25.4) < 0.05, "the words moved");
+});
+
+test("Word gives a single low line of Hindi a taller row around the same baseline, and leaves other text alone", async () => {
+  const boxOf = async (value: string, lineHeight: number) => {
+    const policy = templatePreviewPolicy("standard-pack", "ethics");
+    policy.activeCoverVariant = "manual";
+    policy.coverComposition = {
+      schemaVersion: 1, authored: true, sourceTemplateId: "custom",
+      background: { color: "#FFFFFF", fit: "cover", focalPoint: { x: 50, y: 50 } },
+      elements: [{ id: "title", type: "text", x: 20, y: 70, width: 150, height: 30, rotation: 0, opacity: 1, zIndex: 1, visible: true, locked: false, content: { kind: "literal", text: value }, fontFamily: "Arial", fontSize: 20, color: "#123456", bold: false, italic: false, underline: false, align: "left", lineHeight, letterSpacing: 0 }],
+    };
+    const document = await (await JSZip.loadAsync(await generateDocx(policy))).file("word/document.xml")!.async("string");
+    const [, top, inset, line] = document.match(/id="cover-text-title"[\s\S]*?margin-top:([\d.-]+)pt[\s\S]*?<v:textbox inset="[\d.]+(?:pt)?,([\d.-]+)pt[\s\S]*?w:line="(\d+)"/)!.map(Number);
+    // Word puts the baseline at 80% of an exact line.
+    return { line: line / 20, baseline: top + inset + line / 20 * 0.8 };
+  };
+  const hindi = await boxOf("\u0928\u0940\u0924\u093F", 0.9), latin = await boxOf("Policy", 0.9);
+  assert.equal(latin.line, 18);
+  assert.ok(hindi.line >= 27, `${hindi.line} pt`);
+  assert.ok(Math.abs(hindi.baseline - latin.baseline) < 0.1, `${hindi.baseline} and ${latin.baseline}`);
+  assert.equal((await boxOf("\u0928\u0940\u0924\u093F", 1.5)).line, 30);
 });
 
 test("AI cover keeps editable Word text layers over its full-page artwork", async () => {

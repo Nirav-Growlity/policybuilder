@@ -167,13 +167,6 @@
   .stagger-5 { animation-delay: 300ms; }
 }
 
-@media (min-width: 1400px) {
-  .cover-editor {
-    height: calc(100vh - 12rem);
-    min-height: 0;
-  }
-}
-
 @media print {
   body { background: #fff; }
 }
@@ -321,11 +314,8 @@
   .pc-company-info-panel > .pc-authoring-panel-header h3 { white-space: normal; overflow: visible; }
 }
 
-/* Cover tooling opts in by region; paper, canvas nodes and Moveable stay independent. */
-.pc-ui [data-cover-editor] { isolation: isolate; border-color: var(--pc-divider); border-radius: 14px; background: var(--pc-inset); box-shadow: none; }
-.pc-ui [data-cover-canvas] { background: var(--pc-inset); }
-.pc-ui [data-cover-canvas] .moveable-control-box { --moveable-color: var(--pc-brand); }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-status], [data-cover-dialog], .pc-ai-cover-workflow, .pc-ai-cover-library) {
+/* The AI cover workflow and library. The cover editor brings its own styles. */
+.pc-ui :is([data-cover-dialog], .pc-ai-cover-workflow, .pc-ai-cover-library) {
   --color-ink: var(--pc-text);
   --color-ink-2: var(--pc-muted);
   --color-muted: var(--pc-muted);
@@ -343,11 +333,11 @@
   background-color: var(--pc-panel);
   border-color: var(--pc-divider);
 }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog], .pc-ai-cover-workflow, .pc-ai-cover-library) :is(h1, h2, h3, h4, h5, h6, .font-display):not([data-ai-cover-preview] *) { font-family: var(--pc-font); }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-status], [data-cover-dialog]) :is(.text-slate-400, .text-slate-500, .text-slate-600, .text-slate-700) { color: var(--pc-muted); }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog]) :is(.border-slate-200, .border-slate-300) { border-color: var(--pc-divider); }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog]) :is(.bg-white, .bg-slate-50, .bg-slate-100) { background-color: var(--pc-inset); }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog]) :is(button, input:not([type="file"]):not([type="color"]):not([type="checkbox"]):not([type="range"]), select, textarea) {
+.pc-ui :is([data-cover-dialog], .pc-ai-cover-workflow, .pc-ai-cover-library) :is(h1, h2, h3, h4, h5, h6, .font-display):not([data-ai-cover-preview] *) { font-family: var(--pc-font); }
+.pc-ui [data-cover-dialog] :is(.text-slate-400, .text-slate-500, .text-slate-600, .text-slate-700) { color: var(--pc-muted); }
+.pc-ui [data-cover-dialog] :is(.border-slate-200, .border-slate-300) { border-color: var(--pc-divider); }
+.pc-ui [data-cover-dialog] :is(.bg-white, .bg-slate-50, .bg-slate-100) { background-color: var(--pc-inset); }
+.pc-ui [data-cover-dialog] :is(button, input:not([type="file"]):not([type="color"]):not([type="checkbox"]):not([type="range"]), select, textarea) {
   min-height: 40px;
   border-radius: 8px;
   font-family: var(--pc-font);
@@ -355,18 +345,14 @@
   line-height: 1.4;
   box-shadow: none;
 }
-.pc-ui :is([data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog]) :is(input:not([type="file"]):not([type="color"]):not([type="checkbox"]):not([type="range"]), select, textarea) { background: var(--pc-panel); color: var(--pc-text); border-color: var(--pc-control); }
-.pc-ui :is([data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel]) label { font-size: 13px; }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel]) button[aria-label] { min-width: 40px; }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel]) button:not([data-cover-action]):hover { background: var(--pc-inset); color: var(--pc-text); }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel]) :is(button[aria-pressed="true"], [data-cover-selected="true"]) { background: var(--pc-selection); color: var(--pc-selection-text); }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog], .pc-ai-cover-workflow, .pc-ai-cover-library) :is(button, a[href], input, select, textarea):focus-visible { outline: 2px solid var(--pc-brand); outline-offset: 2px; }
+.pc-ui [data-cover-dialog] :is(input:not([type="file"]):not([type="color"]):not([type="checkbox"]):not([type="range"]), select, textarea) { background: var(--pc-panel); color: var(--pc-text); border-color: var(--pc-control); }
+.pc-ui :is([data-cover-dialog], .pc-ai-cover-workflow, .pc-ai-cover-library) :is(button, a[href], input, select, textarea):focus-visible { outline: 2px solid var(--pc-brand); outline-offset: 2px; }
 .pc-ui [data-cover-action="primary"] { background: var(--pc-primary); color: var(--pc-primary-text); border-color: var(--pc-primary); }
 .pc-ui [data-cover-action="danger"] { background: var(--pc-error); color: var(--pc-error-text); border-color: var(--pc-error); }
 .pc-ui [data-cover-action="danger-text"] { color: var(--pc-error); }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog]) button { transition: color 150ms, background-color 150ms, border-color 150ms; }
-.pc-ui :is([data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog]) p { font-size: 14px; }
-.pc-ui :is([data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog]) .font-mono { font-family: var(--font-mono); }
+.pc-ui [data-cover-dialog] button { transition: color 150ms, background-color 150ms, border-color 150ms; }
+.pc-ui [data-cover-dialog] p { font-size: 14px; }
+.pc-ui [data-cover-dialog] .font-mono { font-family: var(--font-mono); }
 .pc-ui .pc-ai-cover-library [data-ai-cover-preview] {
   --color-ink: #0e1a14; --color-ink-2: #2d3a32; --color-muted: #6b7971;
   --color-paper: #ffffff; --color-cream: #faf7f1; --color-cream-2: #f3eee3;
@@ -376,8 +362,7 @@
 }
 .pc-ui :is(.pc-ai-cover-workflow, .pc-ai-cover-library) button { min-height: 40px; border-radius: 8px; font-family: var(--pc-font); font-size: 13px; transition: color 150ms, background-color 150ms, border-color 150ms; box-shadow: none; }
 .pc-ui .pc-ai-cover-library article:not([data-ai-cover-preview] *) { border-color: var(--pc-divider); border-radius: 14px; box-shadow: none; }
-.pc-ui [data-cover-canvas] [data-cover-element]:focus-visible { outline: 2px solid var(--pc-brand); outline-offset: 2px; }
-.pc-ui :is([data-cover-toolbar], [data-cover-tools], [data-cover-properties], [data-cover-mobile-tools], [data-cover-mobile-panel], [data-cover-dialog], .pc-ai-cover-workflow, .pc-ai-cover-library) button:active:not(:disabled) { transform: scale(.98); }
+.pc-ui :is([data-cover-dialog], .pc-ai-cover-workflow, .pc-ai-cover-library) button:active:not(:disabled) { transform: scale(.98); }
 
 /* Opted-in record pages own their backdrop; later feature bodies retain legacy styling. */
 div:has(> #workspace-main > [data-pc-pilot="inventory"]),

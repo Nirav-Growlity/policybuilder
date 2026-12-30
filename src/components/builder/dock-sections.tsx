@@ -2,9 +2,11 @@
 
 import * as React from "react";
 import { getPolicyProfile } from "@/lib/constants";
+import { withoutKeptCovers } from "@/lib/cover-composition";
 import { useBuilder } from "@/lib/store";
 import { useToast } from "@/components/ui/toast";
-import { generateAndApplyAICover } from "@/components/builder/ai-cover-workflow";
+import { generateAutomaticAICover } from "@/components/builder/ai-cover-workflow";
+import { arrivingAICover, mayGenerateCoverAutomatically } from "@/components/builder/cover-editor-state";
 import { policyCraftExportContext, policyCraftScopeKey, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
 
 export function usePolicyDownload() {
@@ -21,10 +23,12 @@ export function usePolicyDownload() {
       const fileBase = (policy.company.name || "Policy").replace(/[^\w\s-]/g, "").replace(/\s+/g, "-");
       const url = kind === "pdf" ? "/api/export/pdf" : "/api/export/docx";
       let policyForExport = policy;
-      if (!policy.aiCoverComposition) {
+      if (mayGenerateCoverAutomatically(useBuilder.getState())) {
         try {
-          const composition = await generateAndApplyAICover(policy, (next) => updatePolicy(() => ({ aiCoverComposition: next, activeCoverVariant: "ai" })), capturedScope);
-          policyForExport = { ...policy, aiCoverComposition: composition, activeCoverVariant: "ai" };
+          await generateAutomaticAICover(policy, (next) => updatePolicy(() => arrivingAICover(useBuilder.getState(), next)), capturedScope);
+          // Export the cover the document uses now: the user may have chosen another one meanwhile.
+          const { coverComposition, aiCoverComposition, activeCoverVariant } = useBuilder.getState().policy;
+          policyForExport = { ...policy, coverComposition, aiCoverComposition, activeCoverVariant };
         } catch (cause) {
           push(`${cause instanceof Error ? cause.message : "The AI cover could not be generated."} Exporting the current cover instead.`, "info");
         }
@@ -35,7 +39,7 @@ export function usePolicyDownload() {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ policy: policyForExport, includeAuthorSignature, authorSignatureDate, ...policyCraftExportContext(capturedScope) }),
+        body: JSON.stringify({ policy: withoutKeptCovers(policyForExport), includeAuthorSignature, authorSignatureDate, ...policyCraftExportContext(capturedScope) }),
         cache: "no-store",
       });
       if (!res.ok) throw new Error("Export failed");

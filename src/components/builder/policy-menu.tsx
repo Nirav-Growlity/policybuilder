@@ -3,6 +3,7 @@
 import * as React from "react";
 import { DropdownMenu } from "radix-ui";
 import { Building2, Ellipsis, FileInput, FileUp, RotateCcw, X } from "lucide-react";
+import { stopPolicyWriting } from "@/lib/ai/policy-writer";
 import { useBuilder } from "@/lib/store";
 import styles from "./policy-menu.module.css";
 
@@ -79,7 +80,9 @@ export function PolicyMenu({ contextFileName, onChooseContext, onRemoveContext, 
           <DropdownMenu.Item
             className={styles.item}
             onSelect={() => {
-              if (window.confirm("Reset all fields and start over?")) reset();
+              if (!window.confirm("Reset all fields and start over?")) return;
+              stopPolicyWriting();
+              reset();
             }}
           >
             <RotateCcw size={16} aria-hidden="true" />Reset all fields

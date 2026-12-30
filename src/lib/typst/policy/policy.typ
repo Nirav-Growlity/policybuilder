@@ -19,6 +19,7 @@
 #let ink = col(pal.ink)
 #let muted = col(pal.muted)
 #let line-color = col(pal.line)
+#let table-line = col(t.tableLine)
 #let accent = col(pal.accent)
 #let on-primary = col(pal.onPrimary)
 #let mm(value) = value * 1mm
@@ -142,12 +143,16 @@
     ))))
 }
 
+#let page-border() = {
+  let b = m.page.border
+  place(top + left, dx: mm(b.insetMm), dy: mm(b.insetMm),
+    rect(width: 210mm - 2 * mm(b.insetMm), height: 297mm - 2 * mm(b.insetMm), stroke: (paint: col(b.color), thickness: b.widthPt * 1pt)))
+}
+
 #let page-background() = context {
   let n = here().page()
   if border-on(n) {
-    let b = m.page.border
-    place(top + left, dx: mm(b.insetMm), dy: mm(b.insetMm),
-      rect(width: 210mm - 2 * mm(b.insetMm), height: 297mm - 2 * mm(b.insetMm), stroke: (paint: col(b.color), thickness: b.widthPt * 1pt)))
+    page-border()
   }
   // The cover never carries the running header; an image cover has no footer either.
   if n > 1 { header-brand() }
@@ -205,40 +210,109 @@
     // `.policy-cover h1 { max-width: 100% }` comes after the simplified cover's 76%
     // in the stylesheet, so the title may use the full width; text-wrap: balance.
     layout(size => balanced(size.width, title))
+    if c.details.len() > 0 {
+      // `.policy-cover-details`: 14 px lines, 18 px under the title.
+      v(18 * px)
+      for detail in c.details { css(size: 14 * px, line-height: 1.5, fill: muted, par(justify: false, detail)) }
+    }
   })
+}
+
+// The font of a cover text, then the one that has the characters it lacks.
+#let cover-fonts(layer, fallback) = (face(layer.font, layer.size * 1pt, weight: if layer.bold { "bold" } else { "regular" }, style: if layer.italic { "italic" } else { "normal" }), fallback).flatten()
+
+// Authored text with a gradient or an outline. The gradient runs down every
+// line, and Typst fits it to the box around the text, so each line has a box of
+// its own. The room above and below keeps the ends inside it on tight lines.
+#let lettered-lines(layer, width, edge) = {
+  let look = layer.lettering
+  let fallback = layer.at("fallback", default: none)
+  let seen(hex) = col(hex).transparentize(100% - layer.opacity * 100%)
+  // The outline is never quite solid (254 of 255): then the PDF holds the letters as
+  // shapes, with the text itself once and unseen for copying. As outlined text, pdf.js
+  // (the builder's own preview, Firefox) draws nothing for hollow letters or a gradient.
+  let ink(hex) = col(hex).transparentize(100% - calc.min(layer.opacity, 254 / 255) * 100%)
+  let size = layer.size * 1pt
+  let line = size * layer.lineHeight
+  let total = line + 2 * size
+  let paint = if look.hollow { rgb(0, 0, 0, 0) } else if look.gradient == none { seen(layer.color) } else {
+    let (from, to, start, end) = look.gradient
+    let stop(em) = (size + em * size) / total * 100%
+    gradient.linear(angle: 90deg, space: rgb, relative: "parent", (seen(from), 0%), (seen(from), stop(start)), (seen(to), stop(end)), (seen(to), 100%))
+  }
+  // An underline is one colour, as in CSS.
+  let rule = if look.gradient != none { seen(look.gradient.to) } else if look.hollow { seen(look.stroke.color) } else { seen(layer.color) }
+  for (index, words) in layer.lines.enumerate() {
+    place(top + left, dy: index * line - size, box(width: width, height: total, align(top + edge, pad(y: size,
+      css(family: layer.font, size: size, line-height: layer.lineHeight, weight: if layer.bold { "bold" } else { "regular" }, fill: paint,
+        tracking: layer.letterSpacing * 1pt, style: if layer.italic { "italic" } else { "normal" }, {
+          set text(stroke: (paint: ink(look.stroke.color), thickness: look.stroke.widthPt * 1pt, join: "miter", miter-limit: 4)) if look.stroke != none
+          set text(font: cover-fonts(layer, fallback)) if fallback != none
+          par(justify: false, if layer.underline { underline(stroke: (paint: rule), words) } else { words })
+        })))))
+  }
 }
 
 // One cover text layer, placed against the page's top-left corner (`origin`
 // is that corner relative to the current position).
 #let cover-text(layer, origin, stroke: none) = {
+  let lettering = layer.at("lettering", default: none)
+  let under = layer.at("under", default: none)
+  let fallback = layer.at("fallback", default: none)
   let drawn = css(family: layer.font, size: layer.size * 1pt, line-height: layer.lineHeight, weight: if layer.bold { "bold" } else { "regular" },
     fill: if stroke == none { col(layer.color).transparentize(100% - layer.opacity * 100%) } else { rgb(0, 0, 0, 0) },
     tracking: layer.letterSpacing * 1pt, style: if layer.italic { "italic" } else { "normal" }, {
       set text(stroke: stroke)
+      set text(font: cover-fonts(layer, fallback)) if fallback != none
       show: it => if layer.underline { underline(it) } else { it }
       par(justify: false, layer.lines.join("
 "))
     })
+  let width = mm(layer.width)
+  let height = mm(layer.height)
+  let edge = align-map.at(layer.align)
+  let content = if layer.clip { box(width: width, height: height, clip: true, align(edge, drawn)) } else {
+    // Authored lines are final: with room to spare on the open side, one that
+    // measures wider here than in the browser overhangs instead of wrapping again.
+    let spare = width * 0.3
+    // CSS letter spacing also follows the last letter; Typst's does not.
+    let trailing = layer.letterSpacing * 1pt
+    let shift = if edge == right { -spare - trailing } else if edge == center { -spare / 2 - trailing / 2 } else { 0pt }
+    box(width: width, height: height, {
+      // Both sizes, as for the outlines below.
+      if under != none { place(top + left, dx: mm(under.area.x), dy: mm(under.area.y), image(under.image, width: mm(under.area.width), height: mm(under.area.height))) }
+      place(top + left, dx: shift, dy: mm(layer.offset), if lettering == none { box(width: width + spare, align(edge, drawn)) } else { lettered-lines(layer, width + spare, edge) })
+    })
+  }
+  // The outer box keeps the turning point in the layer's centre: `rotate` is a
+  // block, and blocks fill the page width here.
   place(top + left, dx: mm(layer.x) + origin.x, dy: mm(layer.y) + origin.y,
-    rotate(layer.rotation * 1deg, origin: center + horizon, reflow: false,
-      box(width: mm(layer.width), height: mm(layer.height), clip: true, align(align-map.at(layer.align), drawn))))
+    box(width: width, height: height, rotate(layer.rotation * 1deg, origin: center + horizon, reflow: false, content)))
 }
 
 // The AI cover's soft text shadow becomes a dark outline painted behind the
 // glyphs (SVG `paint-order: stroke fill`), as in the Word export. Typst strokes
 // on top of the fill, so the outlines are drawn on their own in a first pass
 // (`outlinePass`), exported as SVG and placed under the text: they are shapes,
-// not a second copy of the text, so copying the title gets it once.
+// not a second copy of the text, so copying the title gets it once. Authored
+// text gets its shadow the same way, but with the preview's soft edge (`under`).
 #let outline-stroke = (paint: rgb(0, 0, 0, 45%), thickness: 0.35mm)
 
 #let composition-cover() = {
   let c = m.cover
   let origin = (x: -mm(m.page.marginXMm), y: -mm(m.page.marginTopMm))
-  place(top + left, dx: origin.x, dy: origin.y, image(c.image, width: 210mm, height: 297mm))
-  if c.outline != none { place(top + left, dx: origin.x, dy: origin.y, 
-    // Both sizes: a placed SVG with only a width lands off by the margin.
-    image(c.outline.image, width: c.outline.widthPt * 1pt, height: c.outline.heightPt * 1pt)) }
-  for layer in c.texts { cover-text(layer, origin) }
+  for run in c.runs {
+    if run.image != none {
+      place(top + left, dx: origin.x + mm(run.image.x), dy: origin.y + mm(run.image.y), image(run.image.path, width: mm(run.image.width), height: mm(run.image.height)))
+    }
+    if run.outline != none {
+      // Both sizes: a placed SVG with only a width lands off by the margin.
+      place(top + left, dx: origin.x, dy: origin.y, image(run.outline.image, width: run.outline.widthPt * 1pt, height: run.outline.heightPt * 1pt))
+    }
+    for layer in run.texts { cover-text(layer, origin) }
+  }
+  // The cover hides the border in the page background, and Chromium draws it on top.
+  if border-on(1) { place(top + left, dx: origin.x, dy: origin.y, page-border()) }
 }
 
 // ---------------------------------------------------------------- contents
@@ -400,7 +474,7 @@
   set table.cell(breakable: false)
   table(
     columns: if columns != none { columns } else { (1fr,) * count },
-    stroke: (paint: line-color, thickness: px),
+    stroke: (paint: table-line, thickness: px),
     inset: 0pt,
     fill: (x, y) => if y == 0 { soft } else if zebra and calc.even(y) { soft } else { none },
     table.header(..tbl.headers.enumerate().map(((i, h)) => cell(header-text(h), alignment: head-aligns.at(i) + horizon, padding: header-padding))),
@@ -788,7 +862,7 @@
 // ---------------------------------------------------------------- document
 
 #if outline-pass {
-  for layer in m.cover.texts.filter(layer => layer.outline) { cover-text(layer, (x: 0pt, y: 0pt), stroke: outline-stroke) }
+  for layer in m.cover.runs.first().texts { cover-text(layer, (x: 0pt, y: 0pt), stroke: if layer.clip { outline-stroke } else { none }) }
 } else {
   if m.cover.kind == "composition" { composition-cover() } else { standard-cover() }
   pagebreak()

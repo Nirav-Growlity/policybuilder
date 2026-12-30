@@ -35,13 +35,9 @@ export function textSectionName(type: EditableTextType) {
   return TEXT_SECTION_NAMES[type];
 }
 
-/** The text an edit works on: a section's text, one objective, or one target's sentence. */
+/** The text of a section that an edit works on. Objectives and targets are edited as rows. */
 export function editSourceText(existing: unknown): string {
-  if (typeof existing === "string") return existing.trim();
-  if (existing && typeof existing === "object" && typeof (existing as { target?: unknown }).target === "string") {
-    return (existing as { target: string }).target.trim();
-  }
-  return "";
+  return typeof existing === "string" ? existing.trim() : "";
 }
 
 const EDIT_ACTIONS = ["improve", "shorten", "grammar", "rewrite", "custom"] as const satisfies readonly AIEdit["action"][];

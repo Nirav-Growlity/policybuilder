@@ -11,6 +11,11 @@ import type { StepId } from "@/lib/types";
 import { getPolicyProfile, getPolicySteps } from "@/lib/constants";
 import { DesignInspector } from "@/components/builder/design-inspector";
 import { usePolicyDownload } from "@/components/builder/dock-sections";
+import { PolicyProgressPill } from "@/components/builder/policy-progress-pill";
+import { Modal } from "@/components/ui/modal";
+import type { PolicySectionItem } from "@/lib/ai/policy-sections";
+import { usePolicyWriter } from "@/lib/ai/policy-writer";
+import { SaveStatusContext } from "@/components/builder/save-status";
 import { DebouncedPolicyPreview } from "@/components/builder/live-preview";
 import { AICoverGenerationLoader } from "@/components/builder/ai-cover-generation-loader";
 import { PolicyRail, PolicyRailSummary, usePolicyStepStates } from "@/components/builder/policy-rail";
@@ -95,13 +100,13 @@ function useDrawerFocus({ active, panel, trigger, onClose }: {
 
 export function BuilderShell({
   children,
-  coverEditing = false,
   saveStatus = null,
   policyMenu,
   taskChip,
   isFirstStep = false,
 }: {
   children: React.ReactNode;
+  /** The shell reads this from the store itself; the builder still passes it. */
   coverEditing?: boolean;
   saveStatus?: string | null;
   policyMenu?: React.ReactNode;
@@ -109,7 +114,7 @@ export function BuilderShell({
   // The first-step flag comes from the builder, which owns the step order.
   isFirstStep?: boolean;
 }) {
-  const { step, setStep, policy, next, prev, coverEditorRequest, includeAuthorSignature, authorSignatureDate, authorSignatureUpdatedAt, isAICoverGenerating } = useBuilder();
+  const { step, setStep, policy, next, prev, coverEditorRequest, backInDesign, includeAuthorSignature, authorSignatureDate, authorSignatureUpdatedAt, isAICoverGenerating } = useBuilder();
   const workspaceScope = usePolicyCraftScope((state) => state.scope);
   const { download, exporting } = usePolicyDownload();
   const policyMeta = getPolicyProfile(policy.policyType);
@@ -134,9 +139,10 @@ export function BuilderShell({
   const [designOpen, setDesignOpen] = React.useState(false);
   const [workflowOpen, setWorkflowOpen] = React.useState(false);
   // Render-time adjustments: a step change to export, or a cover edit request,
-  // always lands in Review, even when Design was open.
+  // always leaves Design, as the cover editor is shown in Review.
   const [seenStep, setSeenStep] = React.useState<StepId>(step);
   const [seenCoverRequest, setSeenCoverRequest] = React.useState(coverEditorRequest);
+  const [seenReturn, setSeenReturn] = React.useState(backInDesign);
   if (step !== seenStep) {
     setSeenStep(step);
     if (step === "export") setDesignOpen(false);
@@ -144,6 +150,11 @@ export function BuilderShell({
   if (coverEditorRequest !== seenCoverRequest) {
     setSeenCoverRequest(coverEditorRequest);
     if (coverEditorRequest) setDesignOpen(false);
+  }
+  // Last, so it wins: an edit that began in Design ends there.
+  if (backInDesign !== seenReturn) {
+    setSeenReturn(backInDesign);
+    setDesignOpen(true);
   }
 
   // The last write step is remembered so Write can return to it from Review.
@@ -158,7 +169,7 @@ export function BuilderShell({
 
   // While the cover editor is open, the mode switcher and Design shortcut are
   // hidden, matching the inspector toggles that this replaces.
-  const coverEditingNow = coverEditing && step === "export";
+  const coverEditingNow = coverEditorRequest !== null && step === "export";
   const mode: BuilderMode = designOpen ? "design" : step === "export" ? "review" : "write";
   // The step rail belongs to writing; Design and Review & export use the full width.
   const showRail = mode === "write";
@@ -221,7 +232,8 @@ export function BuilderShell({
         event.preventDefault();
         if (!coverEditingNow) setDesignOpen((open) => !open);
       }
-      if ((event.ctrlKey || event.metaKey) && (event.key === "\\" || event.key === "[")) {
+      // Ctrl+[ sends layers back in the cover editor.
+      if ((event.ctrlKey || event.metaKey) && (event.key === "\\" || (event.key === "[" && !coverEditingNow))) {
         event.preventDefault();
         toggleSidebar();
       }
@@ -234,12 +246,33 @@ export function BuilderShell({
     contentRef.current?.scrollTo({ top: 0, behavior: "auto" });
   }, [step]);
 
+  // From the progress list: the step opens at the section, once the step is on the page.
+  const [openedSection, setOpenedSection] = React.useState<{ panel: string } | null>(null);
+  const openSection = (item: PolicySectionItem) => {
+    const { focusAreas } = useBuilder.getState().policy;
+    const place = focusAreas.filter(Boolean).indexOf(item.area ?? "") + 1;
+    setDesignOpen(false);
+    setStep(item.step);
+    setOpenedSection({ panel: item.kind === "qualitative" ? `objectives-${place}` : item.kind === "quantitative" ? `targets-${place}` : `section-${item.id}` });
+  };
+  React.useEffect(() => {
+    const panel = openedSection && document.getElementById(openedSection.panel);
+    if (!panel) return;
+    panel.setAttribute("tabindex", "-1");
+    panel.scrollIntoView({ block: "start" });
+    panel.focus({ preventScroll: true });
+  }, [openedSection]);
+
+  const writingNow = usePolicyWriter((state) => Object.values(state.statuses).some((status) => status !== "failed"));
+  const [confirmExport, setConfirmExport] = React.useState<"pdf" | "docx" | null>(null);
+  const requestDownload = (kind: "pdf" | "docx") => { if (writingNow) setConfirmExport(kind); else void download(kind); };
+
   const modeButton = (value: BuilderMode, label: string, onSelect: () => void) => (
     <button type="button" aria-pressed={mode === value} onClick={onSelect} className={styles.modeButton}>{label}</button>
   );
 
   return (
-    <div className={styles.shell} data-sidebar-preference-loaded={sidebarPreferenceLoaded || undefined} data-builder-mode={mode} style={{ "--rail-offset": `${showRail && !narrowViewport ? (railExpanded ? 272 : 68) : 0}px` } as React.CSSProperties}>
+    <div className={styles.shell} data-sidebar-preference-loaded={sidebarPreferenceLoaded || undefined} data-builder-mode={mode} data-cover-editing={coverEditingNow || undefined} style={{ "--rail-offset": `${showRail && !narrowViewport ? (railExpanded ? 272 : 68) : 0}px` } as React.CSSProperties}>
       {showRail && workflowOpen && <button type="button" aria-label="Close workflow navigation" onClick={closeWorkflow} className={styles.scrim} />}
       {showRail && (
         <aside ref={workflowPanel} tabIndex={-1} id="builder-workflow" role={narrowViewport ? "dialog" : undefined} aria-modal={narrowViewport && workflowOpen || undefined} aria-label="Builder workflow navigation" aria-hidden={narrowViewport && !workflowOpen || undefined} inert={narrowViewport && !workflowOpen}
@@ -278,7 +311,7 @@ export function BuilderShell({
               <span className={styles.policyLabel}>{policyMeta.label}</span>
               {workspaceScope?.organizationName ? <><span aria-hidden="true" className={styles.separator}>·</span><span className={styles.orgName}>{workspaceScope.organizationName}</span></> : null}
             </p>
-            {saveStatus !== null && <span role="status" aria-live="polite" className={styles.saveStatus}>{saveStatus}</span>}
+            {saveStatus !== null && <span role="status" aria-live={writingNow ? "off" : "polite"} className={styles.saveStatus}>{saveStatus}</span>}
           </div>
           {!coverEditingNow && <div role="group" aria-label="Builder mode" className={styles.modeSwitch}>
             {modeButton("write", "Write", enterWrite)}
@@ -286,6 +319,7 @@ export function BuilderShell({
             {modeButton("review", "Review & export", enterReview)}
           </div>}
           <div className={styles.headerEnd}>
+            {!coverEditingNow && <PolicyProgressPill onOpen={openSection} />}
             {taskChip}
             {mode === "write" && policyMenu}
             {mode === "write" && <button ref={previewTrigger} type="button" aria-pressed={previewOpen} aria-controls={previewOpen ? "builder-preview" : undefined} onClick={togglePreview} className={clsx(styles.headerButton, previewOpen && styles.headerButtonActive)}>Preview</button>}
@@ -311,20 +345,20 @@ export function BuilderShell({
           ) : (
             <>
               <div className={styles.main}>
-                <div id="builder-content" ref={contentRef} className={styles.scrollRegion}>
-                  <div className={styles.frame}>
-                    <div className={clsx(styles.stepHeading, reviewing && styles.stepHeadingWithActions)}>
+                <div id="builder-content" ref={contentRef} className={clsx(styles.scrollRegion, coverEditingNow && styles.scrollRegionEditing)}>
+                  <div className={clsx(styles.frame, coverEditingNow && styles.frameEditing)}>
+                    {!coverEditingNow && <div className={clsx(styles.stepHeading, reviewing && styles.stepHeadingWithActions)}>
                       <div className="min-w-0">
                         <h1 className={styles.title}>{currentStep?.label}</h1>
                         {currentStep?.desc ? <p className={styles.subtitle}>{currentStep.desc}</p> : null}
                       </div>
                       {reviewing && <div role="group" aria-label="Export document" className={styles.exportActions}>
-                        <Button variant="secondary" size="md" disabled={!!exporting} loading={exporting === "docx"} icon={<FileText size={14} aria-hidden="true" />} onClick={() => download("docx")}>{exporting === "docx" ? "Downloading Word…" : "Download Word"}</Button>
-                        <Button variant="primary" size="md" disabled={!!exporting} loading={exporting === "pdf"} icon={<FileDown size={14} aria-hidden="true" />} onClick={() => download("pdf")}>{exporting === "pdf" ? "Downloading PDF…" : "Download PDF"}</Button>
+                        <Button variant="secondary" size="md" disabled={!!exporting} loading={exporting === "docx"} icon={<FileText size={14} aria-hidden="true" />} onClick={() => requestDownload("docx")}>{exporting === "docx" ? "Downloading Word…" : "Download Word"}</Button>
+                        <Button variant="primary" size="md" disabled={!!exporting} loading={exporting === "pdf"} icon={<FileDown size={14} aria-hidden="true" />} onClick={() => requestDownload("pdf")}>{exporting === "pdf" ? "Downloading PDF…" : "Download PDF"}</Button>
                         <span className="sr-only" role="status" aria-live="polite">{exporting ? `Preparing ${exporting === "pdf" ? "PDF" : "Word"} download.` : ""}</span>
                       </div>}
-                    </div>
-                    {children}
+                    </div>}
+                    <SaveStatusContext.Provider value={saveStatus}>{children}</SaveStatusContext.Provider>
                   </div>
                 </div>
                 {!reviewing && <div className={styles.footer}>
@@ -353,6 +387,18 @@ export function BuilderShell({
           )}
         </div>
       </main>
+      <Modal
+        open={confirmExport !== null}
+        onClose={() => setConfirmExport(null)}
+        title="AI is still writing this policy"
+        description="Sections that are not finished yet will be missing from the file."
+        width={460}
+      >
+        <div className="flex flex-col-reverse justify-end gap-2 sm:flex-row">
+          <Button variant="secondary" size="md" onClick={() => setConfirmExport(null)}>Wait for the text</Button>
+          <Button variant="primary" size="md" onClick={() => { const kind = confirmExport; setConfirmExport(null); if (kind) void download(kind); }}>Export anyway</Button>
+        </div>
+      </Modal>
     </div>
   );
 }

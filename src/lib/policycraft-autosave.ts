@@ -8,6 +8,13 @@ export function createDraftAutosave<T>(delayMs = 900) {
   let failure: unknown = null;
   let drainPromise: Promise<void> | null = null;
   let resolveIdle: (() => void) | null = null;
+  let waiting: { resolve: () => void; reject: (cause: unknown) => void }[] = [];
+
+  function turnAway(cause: unknown) {
+    const left = waiting;
+    waiting = [];
+    left.forEach(({ reject }) => reject(cause));
+  }
 
   function idlePromise(): Promise<void> {
     return new Promise((resolve) => { resolveIdle = resolve; });
@@ -35,10 +42,15 @@ export function createDraftAutosave<T>(delayMs = 900) {
     try {
       while (!cancelled && pending) {
         const next = pending;
+        const served = waiting;
         pending = null;
+        waiting = [];
         try {
           await next.save(next.payload);
+          served.forEach(({ resolve }) => resolve());
         } catch (error) {
+          served.forEach(({ reject }) => reject(error));
+          turnAway(error);
           // The caller owns visible error state. Retain the failure so a
           // navigation flush cannot mistake it for a completed save.
           failure = error;
@@ -56,6 +68,22 @@ export function createDraftAutosave<T>(delayMs = 900) {
     }
   }
 
+  /**
+   * Saves this payload without the delay. Settles as soon as it, or a newer one that took its place, is stored, so it
+   * also ends while the draft goes on changing. flush() waits until nothing is left.
+   */
+  function saveNow(payload: T, save: DraftSave<T>): Promise<void> {
+    if (cancelled) return Promise.reject(new Error("The draft is closed."));
+    const stored = new Promise<void>((resolve, reject) => { waiting.push({ resolve, reject }); });
+    schedule(payload, save);
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!saving) void drain();
+    return stored;
+  }
+
   async function flush(): Promise<void> {
     if (timer !== null) {
       clearTimeout(timer);
@@ -69,6 +97,7 @@ export function createDraftAutosave<T>(delayMs = 900) {
 
   return {
     schedule,
+    saveNow,
     flush,
     isSaving: () => saving,
     hasPending: () => pending !== null,
@@ -77,6 +106,7 @@ export function createDraftAutosave<T>(delayMs = 900) {
       if (timer !== null) clearTimeout(timer);
       timer = null;
       pending = null;
+      turnAway(new Error("The draft is closed."));
       if (!saving) {
         const resolve = resolveIdle;
         resolveIdle = null;

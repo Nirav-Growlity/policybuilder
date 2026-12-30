@@ -12,6 +12,7 @@ import { Panel } from "@/components/ui/panel";
 import { Button } from "@/components/ui/button";
 import { Eye, EyeOff, GripVertical, ChevronUp, ChevronDown, Plus, Trash2, X, ListTree, FileText, LockKeyhole, TriangleAlert } from "lucide-react";
 import { resolveRevisionHistory } from "@/lib/revision-history";
+import { withEffectiveDate } from "../effective-date";
 import { StepRoot, authoring as ui } from "./authoring-ui";
 import { ReviewDateFields } from "./review-date-fields";
 
@@ -46,24 +47,6 @@ export function StepStructure() {
       outlineNumbers.push(null);
     }
   }
-
-  const handleEffectiveDateChange = (date: string) => {
-    updatePolicy((p) => {
-      const updatedCompany = { ...p.company, effectiveDate: date };
-      // Effective date is the baseline for both last review and next review:
-      // Clear or adjust any previously selected dates that precede the new baseline
-      if (date && updatedCompany.lastReviewDate && updatedCompany.lastReviewDate < date) {
-        updatedCompany.lastReviewDate = "";
-      }
-      if (date && updatedCompany.reviewDate && updatedCompany.reviewDate < date) {
-        updatedCompany.reviewDate = "";
-      }
-      return {
-        company: updatedCompany,
-        revisionHistory: resolveRevisionHistory(p.revisionHistory, date, updatedCompany.lastReviewDate, updatedCompany.reviewFrequency),
-      };
-    });
-  };
 
   const move = (index: number, direction: -1 | 1) => updatePolicy((p) => {
     const next = [...(p.sections || [])];
@@ -168,7 +151,7 @@ export function StepStructure() {
                   <Field label="Effective date">
                     <DatePicker
                       value={co.effectiveDate || ""}
-                      onChange={handleEffectiveDateChange}
+                      onChange={(date) => updatePolicy((p) => withEffectiveDate(p, date))}
                       placeholder="DD-MM-YYYY"
                       ariaLabel="Effective date"
                     />

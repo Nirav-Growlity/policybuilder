@@ -40,21 +40,24 @@ import {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { A4, pageBorderSpaceMm, pageFooterDistanceMm, pageHeaderLogoTopMm, pageMarginMm } from "../page-geometry";
 import { getPolicyDocumentTheme, logoScaleFactor, runningLogoFit } from "../document-themes";
-import { decodeLogoDataUrl, fitRunningLogo, prepareRunningLogo } from "../running-logo";
+import { decodeLogoDataUrl, fitRunningLogo, prepareRunningLogo, withTrimmedCoverLogos } from "../running-logo";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 import { buildDocumentRenderModel, getRunningHeaderBrand, type AuthorApprovalRenderData, type DocumentRenderModel, type DocumentRenderSection } from "../document-render-model";
-import { documentHex, tableLabelAlignment, type DocumentThemeDefinition, type ResolvedDocumentThemeDefinition } from "../document-themes";
+import { documentHex, tableLabelAlignment, tableLineColor, type DocumentThemeDefinition, type ResolvedDocumentThemeDefinition } from "../document-themes";
 import { formatQuantitativeTargetSentence, groupQuantitativeTargets, normalizePolicyQuantitative, type QuantitativeTargetGroup } from "../quantitative";
 import { typesetProse } from "../hyphenation";
+import { escapeXml, printableData } from "../plain-text";
 import { convertSoftHyphens } from "./soft-hyphens";
-import { getCoverBindingValue, getCoverTextPresentation } from "../cover-composition";
-import type { DocumentTextAlignment, Policy, QuantitativeArea, RichTextBlock } from "../types";
+import { COVER_DETAILS_GROUP_ID, COVER_HEIGHT_MM, STANDARD_COVER_DETAILS, coverTextValue, getCoverTextPresentation, type CoverTextSource } from "../cover-composition";
+import type { CoverElement, DocumentTextAlignment, Policy, QuantitativeArea, RichTextBlock } from "../types";
 import { DEFAULT_TYPOGRAPHY } from "../typography";
 import { embedDocumentFontStyles, embeddedDocumentFonts } from "./document-fonts";
-import { resolveCoverTextLayout } from "../cover-renderer";
-import { renderCoverRaster } from "../cover-raster";
+import { TALL_LINE, coverFallbackFont, coverFontRuns, coverLetterMetrics, drawnCoverTextRows, hasTallMarks, measureCoverTextMm, resolveCoverTextLayout } from "../cover-renderer";
+import { renderCoverLayers, renderCoverRaster } from "../cover-raster";
+import { coverWordEffects, coverWordFont, embedCoverFonts } from "./cover-fonts";
+import { cssLineMetrics, typstFontFamily } from "../typst/fonts";
 import { listMarkerText } from "../list-formatting";
 import { fontLineMetrics } from "../typst/fonts";
 
@@ -95,7 +98,10 @@ function docxTableLabelAlignment(value: DocumentTextAlignment) {
  * Word works the contents page numbers out for itself (see `contentsPageHeader`);
  * `options.pages` is what viewers that never update fields show instead.
  */
-export async function generateDocx(inputPolicy: Policy, authorApproval?: AuthorApprovalRenderData, options: DocxOptions = {}): Promise<Buffer> {
+export async function generateDocx(policy: Policy, approval?: AuthorApprovalRenderData, options: DocxOptions = {}): Promise<Buffer> {
+  // The docx package writes control characters as they are, and Word then refuses the file. Cleaned here, no text can get around it.
+  const inputPolicy = printableData(policy);
+  const authorApproval = printableData(approval);
   const theme = getPolicyDocumentTheme(inputPolicy);
   const margin = theme.collection === "professional" || theme.pageBorder.enabled ? Math.round(pageMarginMm(theme.pageBorder) * A4.pointsPerMm * 20) : 1000;
   return geometry.run(margin, () => docPropertyIds.run(docPropertiesUniqueNumericIdGen(), () => generateDocxDocument(inputPolicy, authorApproval, options.pages)));
@@ -129,7 +135,7 @@ function drawingAltText(name: string, description = name) {
   return { id: String(nextId()), title: name, description, name };
 }
 async function generateDocxDocument(inputPolicy: Policy, authorApproval?: AuthorApprovalRenderData, pages?: DocxPageNumbers): Promise<Buffer> {
-  const policy = normalizePolicyQuantitative(inputPolicy);
+  const policy = await withTrimmedCoverLogos(normalizePolicyQuantitative(inputPolicy));
   const model = buildDocumentRenderModel(policy, authorApproval);
   const { theme, typography } = model;
   const spacingScale = densityScale(theme.density);
@@ -218,12 +224,14 @@ async function generateDocxDocument(inputPolicy: Policy, authorApproval?: Author
       ...(theme.pageBorder.enabled ? { header: Math.round(pageHeaderLogoTopMm(theme.pageBorder) * A4.pointsPerMm * 20) } : {}),
     },
   };
+  const { composition } = model.cover;
+  const coverText = composition?.elements.flatMap((element) => element.type === "text"
+    ? coverTextFonts(policy, element, composition)
+    : []) ?? [];
   const fontFamilies = [
     typography.fontFamily,
     typography.headingFontFamily || typography.fontFamily,
-    ...(model.cover.composition?.elements.flatMap((element) => element.type === "text"
-      ? [getCoverTextPresentation(element, model.cover.composition!.sourceTemplateId).fontFamily]
-      : []) || []),
+    ...coverText.flatMap(({ family, own }) => own ? [] : [family]),
   ];
   const doc = new Document({
     fonts: await embeddedDocumentFonts(fontFamilies),
@@ -314,7 +322,8 @@ async function generateDocxDocument(inputPolicy: Policy, authorApproval?: Author
     ],
   });
 
-  return embedDocumentFontStyles(await convertSoftHyphens((await Packer.toBuffer(doc)) as Buffer), fontFamilies);
+  const packed = await embedDocumentFontStyles(await convertSoftHyphens((await Packer.toBuffer(doc)) as Buffer), fontFamilies);
+  return embedCoverFonts(packed, coverText.flatMap(({ own }) => own ?? []));
 }
 
 
@@ -349,6 +358,11 @@ function buildCover(model: DocumentRenderModel, logo: LogoImage, logoAlignment: 
     brand,
     spacer(520),
     coverTitleParagraph(cover.policyLabel, theme, typography, 72, undefined, logoAlignment),
+    ...cover.details.map(({ text }, index) => new Paragraph({
+      alignment: logoAlignment,
+      spacing: { before: index ? 0 : STANDARD_COVER_DETAILS.marginTopPx * 15, after: 0, line: Math.round(240 * STANDARD_COVER_DETAILS.lineHeight / 1.2) },
+      children: [new TextRun({ text, font: typography.fontFamily, size: STANDARD_COVER_DETAILS.fontSizePx * 1.5, color: documentHex(theme.colors.muted) })],
+    })),
   ];
 }
 
@@ -570,7 +584,7 @@ function buildToc(model: DocumentRenderModel, pages?: DocxPageNumbers): DocBlock
 
 /** A Word field with the result it shows until Word updates it. */
 function fieldRuns(instruction: string, cached: number | undefined, run: { font: string; size: number; color: string }, hidden = false): ParagraphChild[] {
-  const font = run.font.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const font = escapeXml(run.font);
   const rpr = `<w:rPr><w:rFonts w:ascii="${font}" w:hAnsi="${font}" w:cs="${font}" w:eastAsia="${font}"/>${hidden ? "<w:vanish/>" : ""}<w:color w:val="${run.color}"/><w:sz w:val="${run.size}"/><w:szCs w:val="${run.size}"/></w:rPr>`;
   return [
     `<w:r>${rpr}<w:fldChar w:fldCharType="begin"/></w:r>`,
@@ -845,7 +859,7 @@ function quantitativeTable(groups: QuantitativeTargetGroup[], availableWidth: nu
   const widths = scaledWidths([QUANTITATIVE_NUMBER_WIDTH, 2100, 5406], availableWidth);
   const headers = [model.listFormatting.quantitativeGroups === "bullet" ? "•" : "Sr No.", "Focus Area", "Targets"];
   const lightHeader = model.theme.collection === "professional" || model.theme.layout.dataLayout === "quiet-rules";
-  const borders = allBorders(documentHex(model.theme.colors.line), BorderStyle.SINGLE, 5);
+  const borders = tableLines(model.theme);
   const headerFill = lightHeader ? documentHex(model.theme.colors.soft) : documentHex(model.theme.colors.primary);
   const headerColor = lightHeader ? documentHex(model.theme.colors.primary) : documentHex(model.theme.colors.onPrimary);
   return fixedTable([
@@ -915,14 +929,15 @@ function dataTable(headers: string[], rows: string[][], widths: number[], theme:
   const headerFill = lightHeader ? documentHex(theme.colors.soft) : documentHex(theme.colors.primary);
   const headerColor = lightHeader ? documentHex(theme.colors.primary) : documentHex(theme.colors.onPrimary);
   const quiet = theme.collection !== "professional" && theme.layout.dataLayout === "quiet-rules";
+  const line = documentHex(tableLineColor(theme));
   const borders = quiet ? {
-    top: border(documentHex(theme.colors.accent), 7),
-    bottom: border(documentHex(theme.colors.line), 5),
+    top: border(documentHex(theme.tableBorder?.color || theme.colors.accent), 7),
+    bottom: border(line, 5),
     left: border(documentHex(theme.colors.paper), 0, BorderStyle.NONE),
     right: border(documentHex(theme.colors.paper), 0, BorderStyle.NONE),
-    insideHorizontal: border(documentHex(theme.colors.line), 5),
+    insideHorizontal: border(line, 5),
     insideVertical: border(documentHex(theme.colors.paper), 0, BorderStyle.NONE),
-  } : allBorders(documentHex(theme.colors.line), BorderStyle.SINGLE, 5);
+  } : tableLines(theme);
   return fixedTable([
     new TableRow({ tableHeader: true, cantSplit: true, children: headers.map((header, index) => tableCell([
       new Paragraph({ children: [new TextRun({ text: header, bold: true, color: headerColor, size: tableTextSize(theme) })] }),
@@ -1139,10 +1154,38 @@ async function buildEditableCustomCoverElements(policy: Policy, model: DocumentR
   const composition = model.cover.composition;
   if (!composition) return [];
   const elements: ParagraphChild[] = [];
-  for (const element of composition.elements.filter((item) => item.visible).sort((left, right) => left.zIndex - right.zIndex)) {
+  const detailsDrop = legacyDetailsDropMm(policy, composition);
+  const layers = composition.elements.filter((item) => item.visible).sort((left, right) => left.zIndex - right.zIndex);
+  // Word stacks layers that share a number in any order, so authored ones are numbered in turn.
+  const stacking = (element: CoverElement) => 100 + (composition.authored ? (layers.indexOf(element) + 1) * 2 : Math.max(1, element.zIndex));
+  // Drawing the pictures is the slow part, so they are all drawn at once.
+  const pictures = await Promise.all(layers.map((element) => composition.authored && (element.type !== "text" || element.highlight) ? renderCoverLayers(policy, composition, [element]) : null));
+  for (const [index, element] of layers.entries()) {
     if (element.type === "text") {
-      const value = element.content.kind === "binding" ? getCoverBindingValue(policy, element.content.binding) : element.content.text;
-      elements.push(editableCoverTextBox(element, value, composition.sourceTemplateId) as unknown as ParagraphChild);
+      const bands = pictures[index];
+      if (bands) {
+        elements.push(new ImageRun({
+          data: bands.png,
+          type: "png",
+          transformation: { width: bands.width * COVER_MM_TO_PX, height: bands.height * COVER_MM_TO_PX },
+          floating: coverElementFloating(bands, stacking(element) - 1),
+          altText: drawingAltText("Highlight behind the text"),
+        }));
+      }
+      const placed = detailsDrop && element.groupId === COVER_DETAILS_GROUP_ID ? { ...element, y: element.y + detailsDrop } : element;
+      elements.push(editableCoverTextBox(placed, coverTextValue(policy, element), composition, stacking(element)) as unknown as ParagraphChild);
+      continue;
+    }
+    if (composition.authored || element.type === "shape") {
+      const picture = pictures[index];
+      if (!picture) continue;
+      elements.push(new ImageRun({
+        data: picture.png,
+        type: "png",
+        transformation: { width: picture.width * COVER_MM_TO_PX, height: picture.height * COVER_MM_TO_PX },
+        floating: coverElementFloating(picture, stacking(element)),
+        altText: drawingAltText(element.type === "shape" ? element.name || "Cover shape" : element.altText),
+      }));
       continue;
     }
     const source = element.type === "logo" ? element.assetId || policy.company.companyLogo : element.assetId;
@@ -1156,14 +1199,14 @@ async function buildEditableCustomCoverElements(policy: Policy, model: DocumentR
         height: Math.max(1, Math.round(element.height * COVER_MM_TO_PX)),
         rotation: element.rotation,
       },
-      floating: coverElementFloating(element),
+      floating: coverElementFloating(element, stacking(element)),
       altText: drawingAltText(element.altText),
     }));
   }
   return elements;
 }
 
-function coverElementFloating(element: EditableCoverMediaElement) {
+function coverElementFloating(element: { x: number; y: number }, zIndex: number) {
   return {
     horizontalPosition: { relative: HorizontalPositionRelativeFrom.PAGE, offset: Math.round(element.x * COVER_MM_TO_EMU) },
     verticalPosition: { relative: VerticalPositionRelativeFrom.PAGE, offset: Math.round(element.y * COVER_MM_TO_EMU) },
@@ -1173,7 +1216,7 @@ function coverElementFloating(element: EditableCoverMediaElement) {
     layoutInCell: false,
     wrap: { type: TextWrappingType.NONE },
     margins: { top: 0, bottom: 0, left: 0, right: 0 },
-    zIndex: 100 + Math.max(1, element.zIndex),
+    zIndex,
   } as const;
 }
 
@@ -1207,29 +1250,109 @@ function coverImageGravity(x: number, y: number): string {
   return `${vertical}${horizontal}`;
 }
 
-function editableCoverTextBox(element: EditableCoverTextElement, value: string, sourceTemplateId: string) {
-  const layout = resolveCoverTextLayout(value, element, sourceTemplateId);
+/** Covers that are not authored keep the faces they have always had. */
+function coverTextWordFont(element: EditableCoverTextElement, presentation: ReturnType<typeof getCoverTextPresentation>, composition: CoverTextSource) {
+  return composition.authored ? coverWordFont(presentation.fontFamily, presentation.bold, element.italic, presentation.fontSize) : undefined;
+}
+
+/** Every font one text needs in Word. `own` is set when the cover brings the faces itself. */
+function coverTextFonts(policy: Policy, element: EditableCoverTextElement, composition: CoverTextSource) {
+  const { presentation, lines } = resolveCoverTextLayout(coverTextValue(policy, element), element, composition);
+  const borrows = composition.authored && lines.some((line) => coverFontRuns(line, presentation.fontFamily).some((run) => run.missing));
+  return [element.fontFamily, ...(borrows ? [coverFallbackFont(element.fontFamily)] : [])]
+    .map((family) => ({ family, own: coverTextWordFont(element, { ...presentation, fontFamily: family }, composition) }));
+}
+
+/**
+ * How much lower the date and revision go in Word on an older cover. Word sets
+ * those titles with the font's own, wider line spacing, so every line after the
+ * first hangs lower than in the other outputs and would run into them.
+ */
+function legacyDetailsDropMm(policy: Policy, composition: NonNullable<DocumentRenderModel["cover"]["composition"]>): number {
+  if (composition.authored) return 0;
+  const texts = composition.elements.filter((element): element is EditableCoverTextElement => element.type === "text");
+  const title = texts.find((element) => element.content.kind === "binding" && element.content.binding === "policyTitle");
+  const details = texts.filter((element) => element.groupId === COVER_DETAILS_GROUP_ID);
+  if (!title || title.rotation || !details.length) return 0;
+  const { lines, rowMm } = drawnCoverTextRows(title, resolveCoverTextLayout(coverTextValue(policy, title), title, composition));
+  const top = Math.min(...details.map((element) => element.y)), bottom = Math.max(...details.map((element) => element.y + element.height));
+  const beside = details.every((element) => element.x >= title.x + title.width || element.x + element.width <= title.x);
+  if (beside || top < title.y + rowMm) return 0;
+  const { ascent, descent } = coverLetterMetrics(title.fontFamily);
+  return Math.max(0, Math.min((lines.length - 1) * rowMm * Math.max(0, ascent + descent - 1), COVER_HEIGHT_MM - 8 - bottom));
+}
+
+function editableCoverTextBox(element: EditableCoverTextElement, value: string, composition: CoverTextSource, zIndex: number) {
+  const layout = resolveCoverTextLayout(value, element, composition);
   const presentation = layout.presentation;
-  const escapeXml = (text: string) => text.replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[character]!);
   const points = (millimetres: number) => `${(millimetres * 72 / 25.4).toFixed(2)}pt`;
-  const color = documentHex(presentation.color);
-  const font = escapeXml(presentation.fontFamily);
   const lines = layout.lines;
-  const runs = lines.map((line, index) => `${index ? "<w:br/>" : ""}<w:t xml:space="preserve">${escapeXml(line)}</w:t>`).join("");
-  const characterSpacing = presentation.letterSpacing ? `<w:spacing w:val="${Math.round(presentation.letterSpacing * 20)}"/>` : "";
-  const runProperties = `<w:rPr><w:rFonts w:ascii="${font}" w:cs="${font}" w:eastAsia="${font}" w:hAnsi="${font}"/>${presentation.bold ? "<w:b/><w:bCs/>" : ""}${element.italic ? "<w:i/><w:iCs/>" : ""}${element.underline ? '<w:u w:val="single"/>' : ""}${presentation.textShadow ? '<w:shadow w:val="true"/>' : ""}<w:color w:val="${color}"/><w:sz w:val="${Math.round(presentation.fontSize * 2)}"/><w:szCs w:val="${Math.round(presentation.fontSize * 2)}"/>${characterSpacing}</w:rPr>`;
+  // Word only moves pairs such as "y," together when asked to.
+  const characterSpacing = `${presentation.letterSpacing ? `<w:spacing w:val="${Math.round(presentation.letterSpacing * 20)}"/>` : ""}${composition.authored ? '<w:kern w:val="2"/>' : ""}`;
+  // Word sizes are half points. Rounding an authored size up could push a line past its box.
+  const size = composition.authored ? Math.floor(presentation.fontSize * 2 + 0.01) : Math.round(presentation.fontSize * 2);
+  // Word ignores the opacity of a text box, so the letters themselves are made see-through.
+  const legacyFill = element.opacity < 1
+    ? `<w14:textFill><w14:solidFill><w14:srgbClr w14:val="${documentHex(presentation.color)}"><w14:alpha w14:val="${Math.round((1 - element.opacity) * 100000)}"/></w14:srgbClr></w14:solidFill></w14:textFill>`
+    : "";
+  const runProperties = (family: string) => {
+    const font = escapeXml(coverTextWordFont(element, { ...presentation, fontFamily: family }, composition)?.name ?? family);
+    const color = documentHex(presentation.gradient?.to ?? (presentation.hollow && presentation.outline ? presentation.outline.color : presentation.color));
+    const underline = element.underline ? `<w:u w:val="single"${presentation.gradient || presentation.hollow ? ` w:color="${color}"` : ""}/>` : "";
+    return `<w:rPr><w:rFonts w:ascii="${font}" w:cs="${font}" w:eastAsia="${font}" w:hAnsi="${font}"/>${presentation.bold ? "<w:b/><w:bCs/>" : ""}${element.italic ? "<w:i/><w:iCs/>" : ""}${underline}${presentation.textShadow && !composition.authored ? '<w:shadow w:val="true"/>' : ""}<w:color w:val="${color}"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/>${characterSpacing}${composition.authored ? coverWordEffects(presentation, element, family) : legacyFill}</w:rPr>`;
+  };
+  const words = (text: string, first: boolean) => `${first ? "" : "<w:br/>"}<w:t xml:space="preserve">${escapeXml(text)}</w:t>`;
+  // Word would pick any font for a character this one lacks, so those get a run in the font the other outputs use.
+  const parts: { missing: boolean; xml: string }[] = [];
+  lines.forEach((line, index) => {
+    const split = composition.authored && line ? coverFontRuns(line, presentation.fontFamily) : [{ text: line, missing: false }];
+    split.forEach(({ text, missing }, position) => {
+      const xml = words(text, !index || position > 0);
+      const last = parts.at(-1);
+      if (last?.missing === missing) last.xml += xml;
+      else parts.push({ missing, xml });
+    });
+  });
+  const runs = parts.map(({ missing, xml }) => `<w:r>${runProperties(missing ? coverFallbackFont(presentation.fontFamily) : presentation.fontFamily)}${xml}</w:r>`).join("");
   const alignment = element.align === "center" ? "center" : element.align === "right" ? "right" : "left";
+  // Word cuts letters off at the edge of the text area, so authored boxes get
+  // room above and below for tight lines: an inset, and space after the text.
+  // Marks of Indian scripts are cut off at the edge of the line itself, so a single
+  // line gets a taller one (mm more) around the same baseline.
+  const taller = composition.authored && lines.length === 1 && hasTallMarks(lines[0]) ? presentation.fontSize * 25.4 / 72 * Math.max(0, TALL_LINE - element.lineHeight) : 0;
+  const room = composition.authored ? presentation.fontSize * 25.4 / 72 * 0.4 + taller * 0.8 : 0;
+  // Word puts the baseline at 80% of an exact line, CSS by the font's own ascent
+  // and descent. Shifting the text within that room makes them agree.
+  const metrics = cssLineMetrics(typstFontFamily(presentation.fontFamily, "Arimo"));
+  const drop = composition.authored ? presentation.fontSize * 25.4 / 72 * Math.max(-0.35, Math.min(0.35, (metrics.ascent - metrics.descent) / 2 - 0.3 * element.lineHeight)) : 0;
+  const height = (composition.authored ? Math.max(element.height, layout.contentHeightMm) : element.height) + room * 2;
+  // Authored lines are as tall as in the preview; "auto" would scale the font's own spacing instead.
+  const lineSpacing = composition.authored
+    ? `w:line="${Math.round((presentation.fontSize * element.lineHeight + taller * 72 / 25.4) * 20)}" w:lineRule="exact"`
+    : `w:line="${Math.round(240 * element.lineHeight)}" w:lineRule="auto"`;
+  const anchor = composition.authored ? element.verticalAlign ?? "top" : "top";
+  // A little wider than the saved box on its open side, so a rounding difference
+  // in Word's own measuring cannot wrap an authored line a second time.
+  const longest = composition.authored ? Math.max(...lines.map((line) => measureCoverTextMm(line, element, presentation.fontSize, presentation.letterSpacing))) : 0;
+  const spare = composition.authored ? Math.max(element.width, longest) * 1.02 - element.width : 0;
+  // Word also cuts a soft shadow off at the sides, and strokes that reach past their letter.
+  const side = composition.authored ? Math.max(presentation.textShadow ? 3 : 0, coverLetterMetrics(presentation.fontFamily).side * presentation.fontSize * 25.4 / 72) : 0;
+  const x = element.x - side - spare * (element.align === "right" ? 1 : element.align === "center" ? 0.5 : 0);
+  const width = element.width + spare + side * 2;
+  const paragraph = `<w:p><w:pPr><w:jc w:val="${alignment}"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:spacing w:before="0" w:after="${Math.round((room - drop - taller * 0.2) * 1440 / 25.4)}" ${lineSpacing}/></w:pPr>${runs}</w:p>`;
+  if (composition.authored && element.rotation) return turnedCoverTextBox(element, { x, y: element.y - room, width, height }, { top: room + drop - taller * 0.8, side }, paragraph, anchor, zIndex);
   const style = [
     "left:0",
     "top:0",
     "position:absolute",
-    `margin-left:${points(element.x)}`,
-    `margin-top:${points(element.y)}`,
-    `width:${points(element.width)}`,
-    `height:${points(element.height)}`,
+    `margin-left:${points(x)}`,
+    `margin-top:${points(element.y - room)}`,
+    `width:${points(width)}`,
+    `height:${points(height)}`,
     `rotation:${element.rotation}`,
-    `z-index:${100 + Math.max(1, element.zIndex)}`,
+    `z-index:${zIndex}`,
     `opacity:${Math.round(element.opacity * 100)}%`,
+    ...(anchor === "top" ? [] : [`v-text-anchor:${anchor}`]),
     "mso-position-horizontal:absolute",
     "mso-position-horizontal-relative:page",
     "mso-position-vertical:absolute",
@@ -1238,10 +1361,27 @@ function editableCoverTextBox(element: EditableCoverTextElement, value: string, 
     // right-aligned title box past its saved width, even with explicit breaks.
     "mso-wrap-style:square",
   ].join(";");
-  const xml = `<w:r><w:pict><v:shape id="cover-text-${escapeXml(element.id)}" type="#_x0000_t202" filled="f" stroked="f" o:allowincell="f" style="${style}"><v:textbox inset="0,0,0,0" style="mso-fit-shape-to-text:f;v-text-anchor:top"><w:txbxContent><w:p><w:pPr><w:jc w:val="${alignment}"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:spacing w:before="0" w:after="0" w:line="${Math.round(240 * element.lineHeight)}" w:lineRule="auto"/></w:pPr><w:r>${runProperties}${runs}</w:r></w:p></w:txbxContent></v:textbox></v:shape><w10:wrap type="none" anchorx="page" anchory="page"/></w:pict></w:r>`;
+  const xml = `<w:r><w:pict><v:shape id="cover-text-${escapeXml(element.id)}" type="#_x0000_t202" filled="f" stroked="f" o:allowincell="f" style="${style}"><v:textbox inset="${side ? points(side) : 0},${room ? points(room + drop - taller * 0.8) : 0},${side ? points(side) : 0},0" style="mso-fit-shape-to-text:f;v-text-anchor:${anchor}"><w:txbxContent>${paragraph}</w:txbxContent></v:textbox></v:shape><w10:wrap type="none" anchorx="page" anchory="page"/></w:pict></w:r>`;
   const imported = ImportedXmlComponent.fromXmlString(xml) as unknown as { root?: unknown[] };
   const root = imported.root?.[0];
   if (!root) throw new Error("Unable to import editable cover text box XML");
+  return root;
+}
+
+/** Word turns the text of a DrawingML shape, but only the frame of a VML one. */
+function turnedCoverTextBox(element: EditableCoverTextElement, box: { x: number; y: number; width: number; height: number }, inset: { top: number; side: number }, paragraph: string, anchor: "top" | "middle" | "bottom", zIndex: number) {
+  const emu = (millimetres: number) => Math.round(millimetres * COVER_MM_TO_EMU);
+  const angle = element.rotation * Math.PI / 180;
+  // The spare width moves the turning point off the saved box's centre; this moves it back.
+  const offCentre = box.x + box.width / 2 - (element.x + element.width / 2);
+  const x = box.x - offCentre * (1 - Math.cos(angle));
+  const y = box.y + offCentre * Math.sin(angle);
+  const { id, name } = drawingAltText(`Cover text ${element.id}`);
+  const label = name.replace(/[&<>"]/g, "");
+  const xml = `<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${zIndex}" behindDoc="0" locked="1" layoutInCell="0" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>${emu(x)}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>${emu(y)}</wp:posOffset></wp:positionV><wp:extent cx="${emu(box.width)}" cy="${emu(box.height)}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="${id}" name="${label}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm rot="${Math.round(((element.rotation % 360) + 360) % 360 * 60000)}"><a:off x="0" y="0"/><a:ext cx="${emu(box.width)}" cy="${emu(box.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr><wps:txbx><w:txbxContent>${paragraph}</w:txbxContent></wps:txbx><wps:bodyPr rot="0" vert="horz" wrap="square" lIns="${emu(inset.side)}" tIns="${emu(inset.top)}" rIns="${emu(inset.side)}" bIns="0" anchor="${{ top: "t", middle: "ctr", bottom: "b" }[anchor]}" anchorCtr="0"><a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`;
+  const imported = ImportedXmlComponent.fromXmlString(xml) as unknown as { root?: unknown[] };
+  const root = imported.root?.[0];
+  if (!root) throw new Error("Unable to import turned cover text box XML");
   return root;
 }
 
@@ -1296,6 +1436,16 @@ function border(color: string, size: number, style: typeof BorderStyle[keyof typ
 function allBorders(color: string, style: typeof BorderStyle[keyof typeof BorderStyle], size: number) {
   const value = border(color, size, style);
   return { top: value, bottom: value, left: value, right: value, insideHorizontal: value, insideVertical: value };
+}
+
+/**
+ * The grid of a policy table. With the default 1 pt border space Word steps every
+ * vertical line at each row. That is lost in the pale line colour but plain in a
+ * chosen one, so a chosen colour drops the space; other documents stay as they were.
+ */
+function tableLines(theme: ResolvedDocumentThemeDefinition) {
+  const line = { ...border(documentHex(tableLineColor(theme)), 5), ...(theme.tableBorder?.color ? { space: 0 } : {}) };
+  return { top: line, bottom: line, left: line, right: line, insideHorizontal: line, insideVertical: line };
 }
 
 function noBorders() {

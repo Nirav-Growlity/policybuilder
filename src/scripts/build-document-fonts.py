@@ -175,8 +175,11 @@ def font_face(family: str, slot: str, weight: int) -> str:
 
 def main() -> None:
     WORD.mkdir(exist_ok=True)
-    for stale in WORD.glob("*.ttf"):
-        stale.unlink()
+    # Only this script's own faces: the cover display fonts in the same folder
+    # belong to build-cover-display-fonts.py.
+    for family in (*LOCAL, *LIBRARY):
+        for slot in STYLE_NAMES:
+            (WORD / f"{slug(family)}-{slot}.ttf").unlink(missing_ok=True)
 
     for family, slots in LOCAL.items():
         for slot, (source, wght) in slots.items():

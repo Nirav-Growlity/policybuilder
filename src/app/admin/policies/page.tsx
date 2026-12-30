@@ -13,6 +13,7 @@ import { SelectMenu } from "@/components/ui/select-menu";
 import { ApplicationSurface } from "@/components/ui/application-surface";
 import { RecordSkeleton } from "@/components/ui/record-skeleton";
 import { POLICY_PROFILES } from "@/lib/constants";
+import { withoutKeptCovers } from "@/lib/cover-composition";
 import { initialPolicy } from "@/lib/store";
 import { usePolicyCraftWorkspace } from "@/components/workspace/workspace-shell";
 import { SelectionPill, TiltCover, useRecordMotion, WorkspaceHero, WorkspaceRouteFallback, WorkspaceSheet } from "@/components/workspace/workspace-motion";
@@ -257,7 +258,7 @@ function AdminPoliciesContent() {
       if (!policy) throw new Error("This policy has no saved content to export.");
       const response = await fetch(`/api/export/${format}`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ policy, ...policyCraftExportContext({ userId: access.actor.id, role: "admin", organizationId: document.organization.id, organizationName: document.organization.name, documentId: document.id, readOnly: !!document.organization.deleted }) }),
+        body: JSON.stringify({ policy: withoutKeptCovers(policy), ...policyCraftExportContext({ userId: access.actor.id, role: "admin", organizationId: document.organization.id, organizationName: document.organization.name, documentId: document.id, readOnly: !!document.organization.deleted }) }),
       });
       if (!response.ok) {
         const result = await response.json().catch(() => null);

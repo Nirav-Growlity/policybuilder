@@ -39,6 +39,12 @@ interface ToastContextValue {
   dismiss: (id: number) => void;
 }
 
+/** The toaster on screen. */
+let shown: ToastContextValue["push"] | null = null;
+
+/** For work that can outlive the screen it was started from. Everything else uses `useToast`. */
+export const pushToast = (...toast: Parameters<ToastContextValue["push"]>) => { shown?.(...toast); };
+
 const ToastContext = React.createContext<ToastContextValue | null>(null);
 
 export function useToast() {
@@ -65,6 +71,10 @@ export function Toaster({ children }: { children: React.ReactNode }) {
   }, []);
 
   const ctx = React.useMemo(() => ({ push, update, dismiss }), [push, update, dismiss]);
+  React.useEffect(() => {
+    shown = push;
+    return () => { if (shown === push) shown = null; };
+  }, [push]);
 
   return (
     <ToastContext.Provider value={ctx}>

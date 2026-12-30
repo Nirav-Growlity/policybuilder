@@ -91,7 +91,7 @@ export function ManagerTaskWorkspace() {
       const body = await response.json().catch(() => null);
       if (response.status === 401) { router.replace("/login?next=%2Fmanager%2Ftasks"); return; }
       if (!response.ok) throw new Error(body?.error || "Could not start this task. Retry to continue.");
-      router.push(`/builder?draft=${encodeURIComponent(body.documentId)}&orgId=${body.organizationId}&taskId=${encodeURIComponent(task.id)}`);
+      router.push(`/builder?draft=${encodeURIComponent(body.documentId)}&orgId=${body.organizationId}&taskId=${encodeURIComponent(task.id)}&setup=1`);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Could not start this task."); }
     finally { setLoadingTask(""); }
   }

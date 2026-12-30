@@ -105,7 +105,7 @@ function coverCompositionPreview(composition: Policy["coverComposition"]): Polic
   return {
     ...composition,
     background: { ...composition.background, assetId: coverAssetIdFromReference(composition.background.assetId) },
-    elements: composition.elements.map((element) => element.type === "text"
+    elements: composition.elements.map((element) => element.type === "text" || element.type === "shape"
       ? element
       : { ...element, ...(element.assetId ? { assetId: coverAssetIdFromReference(element.assetId) } : {}) }),
   };

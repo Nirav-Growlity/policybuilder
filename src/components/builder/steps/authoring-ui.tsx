@@ -5,7 +5,7 @@ import { clsx } from "clsx";
 import { gsap } from "gsap";
 import { useGSAP } from "@gsap/react";
 import { motion } from "motion/react";
-import { Textarea } from "@/components/ui/input";
+import { Textarea, type TextareaProps } from "@/components/ui/input";
 import styles from "./authoring.module.css";
 import { StreamingProse, useRevealText } from "@/components/ui/ai-stream";
 import type { TextReveal } from "@/lib/ai/text-reveal";
@@ -20,7 +20,8 @@ export function StepRoot({ children, className }: { children: React.ReactNode; c
   useGSAP(() => {
     const root = ref.current;
     if (!root) return;
-    gsap.from(Array.from(root.children), { y: 14, autoAlpha: 0, duration: 0.46, ease: "power3.out", stagger: 0.06, clearProps: "opacity,visibility,transform" });
+    // Opacity only: a panel that is hidden while it waits its turn could not take the focus.
+    gsap.from(Array.from(root.children), { y: 14, opacity: 0, duration: 0.46, ease: "power3.out", stagger: 0.06, clearProps: "opacity,transform" });
   }, { scope: ref });
 
   return (
@@ -45,7 +46,7 @@ export function useAutosize(value: string) {
   return { ref, resize };
 }
 
-type AutosizeTextareaProps = Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChange"> & {
+type AutosizeTextareaProps = Omit<TextareaProps, "value" | "onChange"> & {
   value: string;
   onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => void;
 };

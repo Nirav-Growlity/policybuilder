@@ -11,7 +11,6 @@ const REQUEST_KINDS: Partial<Record<AIRequestType, StandardSectionKind[]>> = {
   qualitative: ["qualitative", "focus"],
   quantitative: ["quantitative", "focus"],
   "quantitative-topic": ["quantitative", "focus"],
-  "quantitative-refine": ["quantitative", "focus"],
   sdg: ["sdg", "focus", "qualitative", "quantitative"],
   responsibilities: ["responsibilities"],
   monitoring: ["monitoring", "responsibilities"],

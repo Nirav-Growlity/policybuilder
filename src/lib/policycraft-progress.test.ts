@@ -110,7 +110,8 @@ test("counts starter-template text already applied to Policy fields", () => {
 
   assert.ok(result.filledSections > 0);
   assert.equal(result.sections.find((section) => section.kind === "qualitative")?.filled, true);
-  assert.equal(result.sections.find((section) => section.kind === "quantitative")?.filled, true);
+  // This starter has targets for its first five focus areas only, so the section is not finished yet.
+  assert.equal(result.sections.find((section) => section.kind === "quantitative")?.filled, false);
   assert.ok(result.sections.some((section) => section.kind === "custom" && section.filled));
 });
 
@@ -143,4 +144,18 @@ test("whitespace-only changes, company details, and cover settings do not alter 
   const after = calculatePolicyProgress(policy);
 
   assert.deepEqual(after, before);
+});
+
+test("objectives and targets count once every focus area has some", () => {
+  const policy = { ...initialPolicy(), focusAreas: ["Energy", "Water"], focusAreaSelection: undefined };
+  const filled = () => calculatePolicyProgress(policy).sections.filter((section) => ["qualitative", "quantitative"].includes(section.kind)).map((section) => section.filled);
+  const row = (target: string) => ({ target, baseline: "", deadline: "" });
+  policy.qualitative = { Energy: ["We save energy."], Water: [" "] };
+  policy.quantitative = [{ area: "Energy", targets: [row("Save 5%.")] }, { area: "Water", targets: [] }];
+  assert.deepEqual(filled(), [false, false]);
+  policy.qualitative = { ...policy.qualitative, Water: ["We save water."] };
+  policy.quantitative = [policy.quantitative[0], { area: "Water", targets: [row("Save 9%.")] }, { area: "An extra topic", targets: [] }];
+  assert.deepEqual(filled(), [true, true], "an extra topic may stay empty");
+  policy.focusAreas = [];
+  assert.deepEqual(filled(), [true, true], "without focus areas any topic counts");
 });

@@ -356,7 +356,7 @@ export function isCompleteQuantitativeYear(value: string, reportingPeriod: "FY" 
 }
 
 // Keeps any well-formed year, converting FY <-> CY by start year; only empty or malformed values fall back.
-function normalizeYear(value: string | undefined, reportingPeriod: "FY" | "CY"): string | null {
+export function normalizeYear(value: string | undefined, reportingPeriod: "FY" | "CY"): string | null {
   const year = parseYearValue(value);
   return year === null ? null : formatQuantitativeYear(year, reportingPeriod);
 }

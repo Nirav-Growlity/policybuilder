@@ -354,12 +354,19 @@ export function renameAreaContent(policy: Policy, previousLabel: string, nextVal
     qualitative[nextLabel] = [...(qualitative[nextLabel] || []), ...movedObjectives];
   }
 
-  const quantitative = policy.quantitative.map((area) =>
-    normalizeSubSector(area.area) === previousKey ? { ...area, area: nextLabel } : area,
-  );
+  const moves = (area: Policy["quantitative"][number]) => normalizeSubSector(area.area) === previousKey;
+  let quantitative = policy.quantitative;
+  if (quantitative.some(moves)) {
+    // An area that was removed earlier may have left targets under the new name. Two entries of one name would hide one of them.
+    const left = quantitative.filter((area) => !moves(area) && area.area === nextLabel).flatMap((area) => area.targets);
+    const first = quantitative.findIndex(moves);
+    quantitative = quantitative
+      .map((area, index) => moves(area) ? { ...area, area: nextLabel, ...(index === first && left.length > 0 ? { targets: [...left, ...area.targets] } : {}) } : area)
+      .filter((area, index) => moves(policy.quantitative[index]) || area.area !== nextLabel);
+  }
   return {
     ...(matchingQualitativeKeys.length > 0 ? { qualitative } : {}),
-    ...(quantitative.some((area, index) => area !== policy.quantitative[index]) ? { quantitative } : {}),
+    ...(quantitative !== policy.quantitative ? { quantitative } : {}),
   };
 }
 
@@ -383,8 +390,8 @@ export interface FocusAreaSpellingResult {
 }
 
 /**
- * Applies a spelling check to the editable areas against the policy as it is now, all renames in one patch.
- * `checked` is what was sent, one area per line, and `corrected` what came back for the same lines.
+ * Renames editable areas in the policy as it is now, all in one patch: after a spelling check or a hand edit.
+ * `checked` holds the names the new ones were made from, and `corrected` the new names in the same order.
  */
 export function applyFocusAreaSpelling(
   policy: Policy,
@@ -406,7 +413,7 @@ export function applyFocusAreaSpelling(
   checked.forEach((entry, index) => {
     const next = (corrected[index] ?? "").trim();
     const current = labels.get(entry.id);
-    if (!next || next === entry.label) return;
+    if (!next || next === entry.label || next === current) return;
     if (current !== entry.label) { skipped += 1; return; }
     const nextKey = normalizeSubSector(next);
     const taken = fixedKeys.includes(nextKey)
@@ -422,9 +429,8 @@ export function applyFocusAreaSpelling(
 
   const nextItems = items.map((item) => {
     const label = labels.get(item.id)!;
-    if (label === item.label) return item;
-    // As with a hand edit, a renamed default stops being the profile's own entry.
-    return { ...item, label, ...(/^profile-\d+$/.test(item.id) ? { id: newFocusAreaItem(label).id } : {}) };
+    // The id stays, also for a default: a new one would rebuild the row and drop the cursor.
+    return label === item.label ? item : { ...item, label };
   });
   return { patch: { ...withEditableFocusAreaItems(policy, nextItems), ...accumulated }, changed, skipped };
 }
@@ -455,11 +461,13 @@ export function visibleQuantitativeAreas(policy: Policy): Policy["quantitative"]
 // Write lists qualitative objectives in focus-area order, so the document does
 // too. The record's own key order only reflects when each area first received
 // an objective. Areas that are no longer focus areas follow in that order.
+// A row added in Write but not filled in yet is not an objective, so it is left out.
 export function visibleQualitativeEntries(policy: Policy): [string, string[]][] {
   const inactive = getInactiveFixedFocusAreaLabels(policy);
   const rank = new Map(policy.focusAreas.map((area, index) => [area, index]));
   return Object.entries(policy.qualitative)
     .filter(([area]) => !inactive.has(normalizeSubSector(area)))
+    .map(([area, objectives]): [string, string[]] => [area, objectives.filter((objective) => objective.trim())])
     .sort(([left], [right]) => (rank.get(left) ?? rank.size) - (rank.get(right) ?? rank.size));
 }
 

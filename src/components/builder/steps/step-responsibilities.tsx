@@ -10,9 +10,11 @@ import { AIActionButton } from "@/components/ui/ai-action-button";
 import { streamAI } from "@/lib/ai/client";
 import type { AIEdit } from "@/lib/ai/prompts";
 import { EDIT_DONE } from "@/lib/ai/policy-edit";
-import { FIELD_BREAK, ITEM_BREAK, keepFinishedSentences, useGenerationStreams } from "@/lib/ai/use-generation-streams";
+import { claimPolicySection } from "@/lib/ai/policy-writer";
+import { encodeRoles, isCompleteRole, newRoles, sectionText, sectionTextPatch } from "@/lib/ai/policy-sections";
+import { keepFinishedSentences, useGenerationStreams } from "@/lib/ai/use-generation-streams";
+import { whileThisPolicyIsOpen } from "@/lib/policycraft-client-scope";
 import { Composing, StreamField, StreamingItems } from "@/components/ui/ai-stream";
-import { parseRequestedCount } from "@/lib/ai/prompts";
 import { BarChart3, History, Plus, RefreshCw, Trash2, UserCheck, Users } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useToast } from "@/components/ui/toast";
@@ -22,11 +24,13 @@ import { resolveRevisionHistory, scheduleAnchorAfter, suggestMinorRevisionNumber
 import { SignatureMaker } from "@/components/builder/signature-maker";
 import { AutosizeTextarea, StepRoot, WritingField, authoring as ui, itemEnter } from "./authoring-ui";
 import { ReviewDateFields } from "./review-date-fields";
+import { QueuedBadge, useSectionWriting } from "./section-writing";
 
 export function StepResponsibilities() {
   const { policy, updatePolicy } = useBuilder();
   const { push } = useToast();
   const streams = useGenerationStreams();
+  const writing = useSectionWriting(streams);
   // Roles that replace a streamed preview appear without an entrance, so the hand-off is invisible.
   const [settledFrom, setSettledFrom] = React.useState<number | null>(null);
   React.useEffect(() => {
@@ -77,64 +81,62 @@ export function StepResponsibilities() {
   };
 
   const generateResp = async (customPrompt?: string) => {
+    const release = claimPolicySection("responsibilities");
     const { reveal, signal } = streams.start("resp");
+    const isOpen = whileThisPolicyIsOpen();
     try {
       const existing = policy.responsibilities;
       const r = await streamAI({ type: "responsibilities", policy, customPrompt, existingContent: existing }, {
         signal,
-        onPartial: (partial) => reveal.set((partial.responsibilities ?? [])
-          .filter((item) => item && typeof item === "object")
-          .map((item) => `${typeof item.role === "string" ? item.role : ""}${typeof item.duty === "string" ? `${FIELD_BREAK}${item.duty}` : ""}`)
-          .join(ITEM_BREAK)),
+        onPartial: (partial) => reveal.set(encodeRoles(partial.responsibilities)),
       });
-      let generated = (r.responsibilities ?? []).filter((item) => typeof item?.role === "string" && typeof item?.duty === "string" && item.role.trim());
-      // A stopped stream keeps only the roles whose duty was finished.
-      if (signal.aborted) generated = generated.filter((item, i) => i < generated.length - 1 || /[.!?]$/.test(item.duty.trim()));
+      if (!isOpen()) return;
       if (r.responsibilities || signal.aborted) {
-        const existingRolesLower = new Set(existing.map((x) => x.role.toLowerCase().trim()));
-        let uniqueNew = generated.filter((x) => !existingRolesLower.has(x.role.toLowerCase().trim()));
-        const reqCount = parseRequestedCount(customPrompt);
-        if (reqCount && reqCount > 0) {
-          uniqueNew = uniqueNew.slice(0, reqCount);
-        }
+        const uniqueNew = newRoles(r.responsibilities, existing, { stopped: signal.aborted, customPrompt });
         if (uniqueNew.length === 0) {
           push(signal.aborted ? "Stopped before a role was finished" : "No new roles generated", "info");
           return;
         }
-        await reveal.finish(uniqueNew.map((x) => `${x.role}${FIELD_BREAK}${x.duty}`).join(ITEM_BREAK));
+        await reveal.finish(encodeRoles(uniqueNew));
+        if (!isOpen()) return;
         setSettledFrom(existing.length);
         updatePolicy((p) => ({ responsibilities: [...p.responsibilities, ...uniqueNew] }));
         push(`Added ${uniqueNew.length} role responsibility details`, "success");
       }
     } catch {
-      push("AI generation failed", "error");
+      if (isOpen()) push("AI generation failed", "error");
     } finally {
+      release();
       streams.end("resp", reveal);
     }
   };
 
   const generateText = async (key: "monitoring" | "review", customPrompt?: string, edit?: AIEdit) => {
+    const release = claimPolicySection(key);
     const { reveal, signal } = streams.start(key);
-    const field = key === "monitoring" ? "monitoring" : "reviewMechanism";
+    const isOpen = whileThisPolicyIsOpen();
     const name = key === "monitoring" ? "Monitoring section" : "Review section";
     try {
-      const r = await streamAI({ type: key, policy, customPrompt, existingContent: policy[field], edit }, {
+      const r = await streamAI({ type: key, policy, customPrompt, existingContent: sectionText(policy, key), edit }, {
         signal,
         onPartial: (partial) => reveal.set(partial.text ?? ""),
       });
+      if (!isOpen()) return;
       // A stopped edit would cut the section short, so it changes nothing.
       if (edit && signal.aborted) { push(`${name} stopped. Nothing was changed.`, "info"); return; }
       const text = signal.aborted ? keepFinishedSentences(r.text ?? "") : r.text;
       if (text) {
         await reveal.finish(text);
-        updatePolicy(() => ({ [field]: text }));
+        if (!isOpen()) return;
+        updatePolicy((p) => sectionTextPatch(p, key, text));
         push(signal.aborted ? `${name} stopped. Finished sentences were kept.` : edit ? `${name} ${EDIT_DONE[edit.action]}.` : `${name} generated`, signal.aborted ? "info" : "success");
       } else if (signal.aborted) {
         push(`${name} stopped before any text was written`, "info");
       }
     } catch {
-      push("AI generation failed", "error");
+      if (isOpen()) push("AI generation failed", "error");
     } finally {
+      release();
       streams.end(key, reveal);
     }
   };
@@ -153,30 +155,39 @@ export function StepResponsibilities() {
     }));
   };
 
+  const roleStream = writing.reveal("responsibilities", "resp");
+  const monitoringStream = writing.reveal("monitoring", "monitoring");
+  const reviewStream = writing.reveal("review", "review");
+  // The builder's writer saves its roles before all of them are shown, so until then only unfinished ones are listed here.
+  const filling = writing.filling("responsibilities");
+  const listedRoles = policy.responsibilities.map((role, index) => ({ role, index })).filter(({ role }) => !filling || !isCompleteRole(role));
+
   return (
     <StepRoot>
       {getSection(policy, "responsibilities")?.enabled && <Panel
+        id="section-responsibilities"
         title="Roles & responsibilities"
         icon={<Users size={17} strokeWidth={1.8} />}
         actions={
           <>
+            {writing.queued("responsibilities") ? <QueuedBadge /> : null}
             <Button variant="secondary" size="sm" icon={<Plus size={14} />} onClick={addRole}>
               Add role
             </Button>
             <AIActionButton
               label="AI Generate"
-              loading={streams.busy("resp")}
+              loading={Boolean(roleStream)}
               onGenerate={(prompt) => generateResp(prompt)}
-              onStop={() => streams.stop("resp")}
+              onStop={() => writing.stop("responsibilities", "resp")}
             />
           </>
         }
       >
-        {policy.responsibilities.length > 0 || streams.busy("resp") ? (
+        {listedRoles.length > 0 || roleStream ? (
           <div className={ui.roles}>
             <AnimatePresence initial={false}>
-              {policy.responsibilities.map((r, i) => (
-                <motion.div key={i} className={ui.roleRow} {...itemEnter} initial={settledFrom !== null && i >= settledFrom ? false : itemEnter.initial}>
+              {listedRoles.map(({ role: r, index: i }) => (
+                <motion.div key={i} className={ui.roleRow} {...itemEnter} initial={(settledFrom !== null && i >= settledFrom) || writing.landed("responsibilities") ? false : itemEnter.initial}>
                   <Input
                     value={r.role}
                     onChange={(e: React.ChangeEvent<HTMLInputElement>) => updateRole(i, "role", e.target.value)}
@@ -205,9 +216,9 @@ export function StepResponsibilities() {
                 </motion.div>
               ))}
             </AnimatePresence>
-            {streams.reveal("resp") ? (
+            {roleStream ? (
               <StreamingItems
-                reveal={streams.reveal("resp")!}
+                reveal={roleStream}
                 waiting={<div className={ui.roleRow} aria-busy="true"><Composing lines={1} compact note="" /><Composing lines={2} compact note="Writing roles and their duties" /></div>}
                 render={([role, duty], index, writing) => (
                   <div key={`streaming-${index}`} className={ui.roleRow} aria-busy={writing || undefined}>
@@ -227,48 +238,56 @@ export function StepResponsibilities() {
       </Panel>}
 
       {getSection(policy, "monitoring")?.enabled && <Panel
+        id="section-monitoring"
         title="Monitoring, reporting & transparency"
         icon={<BarChart3 size={17} strokeWidth={1.8} />}
         actions={
-          <AIActionButton
-            label="AI Write"
-            loading={streams.busy("monitoring")}
-            onGenerate={(prompt) => generateText("monitoring", prompt)}
-            onStop={() => streams.stop("monitoring")}
-            hasContent={Boolean(policy.monitoring.trim())}
-            onEdit={(action, instruction) => generateText("monitoring", undefined, { action, instruction })}
-          />
+          <>
+            {writing.queued("monitoring") ? <QueuedBadge /> : null}
+            <AIActionButton
+              label="AI Write"
+              loading={Boolean(monitoringStream)}
+              onGenerate={(prompt) => generateText("monitoring", prompt)}
+              onStop={() => writing.stop("monitoring", "monitoring")}
+              hasContent={Boolean(policy.monitoring.trim())}
+              onEdit={(action, instruction) => generateText("monitoring", undefined, { action, instruction })}
+            />
+          </>
         }
       >
         <WritingField
           value={policy.monitoring}
           label="Monitoring, reporting & transparency"
-          busy={streams.busy("monitoring")}
-          stream={streams.reveal("monitoring")}
+          busy={Boolean(monitoringStream)}
+          stream={monitoringStream}
           onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => updatePolicy(() => ({ monitoring: e.target.value }))}
           placeholder="Describe how performance is monitored, which KPIs are tracked, review frequency, and how findings are reported..."
         />
       </Panel>}
 
       {getSection(policy, "review")?.enabled && <Panel
+        id="section-review"
         title="Review mechanism & continuous improvement"
         icon={<RefreshCw size={17} strokeWidth={1.8} />}
         actions={
-          <AIActionButton
-            label="AI Write"
-            loading={streams.busy("review")}
-            onGenerate={(prompt) => generateText("review", prompt)}
-            onStop={() => streams.stop("review")}
-            hasContent={Boolean(policy.reviewMechanism.trim())}
-            onEdit={(action, instruction) => generateText("review", undefined, { action, instruction })}
-          />
+          <>
+            {writing.queued("review") ? <QueuedBadge /> : null}
+            <AIActionButton
+              label="AI Write"
+              loading={Boolean(reviewStream)}
+              onGenerate={(prompt) => generateText("review", prompt)}
+              onStop={() => writing.stop("review", "review")}
+              hasContent={Boolean(policy.reviewMechanism.trim())}
+              onEdit={(action, instruction) => generateText("review", undefined, { action, instruction })}
+            />
+          </>
         }
       >
         <WritingField
           value={policy.reviewMechanism}
           label="Review mechanism & continuous improvement"
-          busy={streams.busy("review")}
-          stream={streams.reveal("review")}
+          busy={Boolean(reviewStream)}
+          stream={reviewStream}
           onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => updatePolicy(() => ({ reviewMechanism: e.target.value }))}
           placeholder="Describe how and when this policy is reviewed, who owns the review, and how changes are communicated..."
         />

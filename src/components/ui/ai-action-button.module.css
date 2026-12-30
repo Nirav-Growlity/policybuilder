@@ -1,7 +1,7 @@
 /* AI action trigger and its generation menu. Colours come from the application tokens. */
 .trigger {
   --ai: var(--pc-brand, #4186f3);
-  --ai-ink: color-mix(in srgb, var(--ai) 78%, var(--pc-text, #0f172a));
+  --ai-ink: color-mix(in srgb, var(--ai) 72%, var(--pc-text, #0f172a));
   position: relative;
   display: inline-flex;
   height: 34px;
@@ -28,7 +28,7 @@
 .trigger:active:not(:disabled) { transform: scale(.97); }
 .trigger[aria-expanded="true"] { border-color: var(--ai); background: color-mix(in srgb, var(--ai) 19%, var(--pc-panel, #fff)); }
 .trigger:focus-visible { outline: 2px solid var(--pc-brand, #4186f3); outline-offset: 2px; }
-.trigger:disabled { cursor: progress; }
+.trigger:disabled { cursor: not-allowed; opacity: .5; }
 
 .icon { display: grid; place-items: center; transition: transform 380ms cubic-bezier(.34, 1.56, .64, 1); }
 .trigger:hover:not(:disabled) .icon { transform: rotate(-14deg) scale(1.12); }
@@ -113,6 +113,7 @@
   text-align: left;
 }
 .menu { display: flex; flex-direction: column; gap: 2px; padding: 6px; }
+.menuNote { margin: 0; padding: 8px 10px 4px; color: var(--pc-muted, #475569); font-size: 12px; line-height: 1.4; }
 .option {
   display: flex;
   width: 100%;

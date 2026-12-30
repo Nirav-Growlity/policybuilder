@@ -80,7 +80,7 @@ for (const { theme, withLogo, engine } of DOCUMENT_THEMES.flatMap(theme => [fals
         const text = content.items.filter(item => "str" in item).map(item => item.str).join(" ");
         if (number === 1) {
           assert.ok(text.includes("REVIEW-CHECK"), `${theme.id}: next-review information should remain in the page footer`);
-          assert.ok(!text.includes("REV-CHECK"), `${theme.id}: revision metadata should not be on the cover`);
+          assert.match(text.replace(/\s+/g, " "), /Revision no\.: REV-CHECK/, `${theme.id}: the cover should show the revision number`);
         }
         assert.ok(text.includes("DOC-CHECK"), `page ${number}: missing document number`);
         if (number > 1) assert.ok(text.includes("Environmental Manager"), `page ${number}: missing reviewer designation`);

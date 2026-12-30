@@ -25,16 +25,21 @@ export type SopStreamFn<Request = SopAiRequest, Result = SopAiResult> = (
  * How the queue talks to one document kind: the request for one item and for
  * the front matter, how to recognise their results, and how to read the
  * sections out of a partial answer. Items are SOPs by default; the employee
- * handbook passes chapters (lib/handbook/ai-client.ts). States keep the field
- * name `sopId` for either kind.
+ * handbook passes chapters (lib/handbook/ai-client.ts) and the policy builder
+ * passes sections (lib/ai/policy-writer.ts). States keep the field names
+ * `sopId` and `partialSections` for every kind.
  */
-export type GenerationAdapter<Manual, Request, Result, ItemResult extends Result, FrontResult extends Result> = {
+export type GenerationAdapter<Manual, Request, Result, ItemResult extends Result, FrontResult extends Result, Partial = SopSection[]> = {
   itemRequest: (manual: Manual, itemId: string) => Request;
-  frontMatterRequest: (manual: Manual) => Request;
   isItemResult: (result: Result) => result is ItemResult;
-  isFrontMatterResult: (result: Result) => result is FrontResult;
-  partialSections: (partial: unknown, manual: Manual, itemId: string) => SopSection[];
+  /** What the item's state carries while its answer arrives. */
+  partialSections: (partial: unknown, manual: Manual, itemId: string) => Partial;
+  /** Only for documents with front matter. */
+  frontMatterRequest?: (manual: Manual) => Request;
+  isFrontMatterResult?: (result: Result) => result is FrontResult;
 };
+
+export type GenerationState<Partial = SopSection[]> = Omit<SopGenerationState, "partialSections"> & { partialSections?: Partial };
 
 type SopItemResult = Extract<SopAiResult, { type: "sop" }>;
 type SopFrontResult = Extract<SopAiResult, { type: "front-matter" }>;
@@ -51,16 +56,20 @@ export const SOP_GENERATION_ADAPTER: GenerationAdapter<SopManual, SopAiRequest, 
   },
 };
 
-export type ManualGenerationOptions<Manual = SopManual, ItemResult = SopItemResult, FrontResult = SopFrontResult> = {
+export type ManualGenerationOptions<Manual = SopManual, ItemResult = SopItemResult, FrontResult = SopFrontResult, Partial = SopSection[]> = {
   getManual: () => Manual;
   sopIds: string[];
   includeFrontMatter: boolean;
   concurrency?: number;
-  onState: (state: SopGenerationState) => void;
+  onState: (state: GenerationState<Partial>) => void;
   onSopDone: (sopId: string, result: ItemResult) => void;
   onFrontMatterDone?: (result: FrontResult) => void;
   /** Called when the front matter failed twice or was cancelled. */
   onFrontMatterError?: (message: string) => void;
+  /** Errors every other item would run into as well. They are not retried and end all the writing. */
+  isFatal?: (error: unknown) => boolean;
+  /** Called once when a fatal error ended the writing. */
+  onFatal?: (error: unknown) => void;
 };
 
 export type GenerationQueueHandle = {
@@ -68,6 +77,10 @@ export type GenerationQueueHandle = {
   cancel(): void;
   /** Retries one failed SOP. */
   retry(sopId: string): void;
+  /** Queues more items. Those already queued or being written are left alone. */
+  add(sopIds: string[]): void;
+  /** Takes one item out, queued or being written, without reporting a state for it. Its answer is discarded. */
+  drop(sopId: string): void;
 };
 
 type Job = {
@@ -86,21 +99,22 @@ function messageOf(error: unknown) {
 export function createGenerationQueue<
   Manual = SopManual,
   Request = SopAiRequest,
-  Result extends { type: string } = SopAiResult,
+  Result = SopAiResult,
   ItemResult extends Result = Result & SopItemResult,
   FrontResult extends Result = Result & SopFrontResult,
+  Partial = SopSection[],
 >(
-  options: ManualGenerationOptions<Manual, ItemResult, FrontResult> & {
+  options: ManualGenerationOptions<Manual, ItemResult, FrontResult, Partial> & {
     stream: SopStreamFn<Request, Result>;
     /** Defaults to SOPs. */
-    adapter?: GenerationAdapter<Manual, Request, Result, ItemResult, FrontResult>;
+    adapter?: GenerationAdapter<Manual, Request, Result, ItemResult, FrontResult, Partial>;
     /** How long the first SOP runs alone before the rest start anyway. */
     warmupMs?: number;
     /** Minimum time between partial-section updates for one SOP. */
     partialIntervalMs?: number;
   },
 ): GenerationQueueHandle {
-  const adapter = options.adapter ?? (SOP_GENERATION_ADAPTER as unknown as GenerationAdapter<Manual, Request, Result, ItemResult, FrontResult>);
+  const adapter = options.adapter ?? (SOP_GENERATION_ADAPTER as unknown as GenerationAdapter<Manual, Request, Result, ItemResult, FrontResult, Partial>);
   const limit = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_SOP_CONCURRENCY));
   const partialInterval = options.partialIntervalMs ?? 120;
   const jobs = new Map<string, Job>();
@@ -110,8 +124,33 @@ export function createGenerationQueue<
   let gateTimer: ReturnType<typeof setTimeout> | undefined;
   let frontMatter: { controller: AbortController; attempts: number } | undefined;
 
-  const report = (job: Job, extra: Partial<SopGenerationState> = {}) => {
+  const report = (job: Job, extra: { partialSections?: Partial; error?: string } = {}) => {
     options.onState({ sopId: job.sopId, status: job.status, ...extra });
+  };
+
+  /** Ends everything that is queued or being written. */
+  const failAll = (message: string) => {
+    if (gateTimer) clearTimeout(gateTimer);
+    gateTimer = undefined;
+    pending.length = 0;
+    frontMatter?.controller.abort();
+    for (const job of jobs.values()) {
+      if (job.status !== "queued" && job.status !== "writing") continue;
+      job.controller?.abort();
+      job.status = "failed";
+      report(job, { error: message });
+    }
+  };
+
+  const add = (sopIds: string[]) => {
+    for (const sopId of sopIds) {
+      const known = jobs.get(sopId)?.status;
+      if (known === "queued" || known === "writing") continue;
+      const job: Job = { sopId, attempts: 0, status: "queued" };
+      jobs.set(sopId, job);
+      pending.push(sopId);
+      report(job);
+    }
   };
 
   const openGate = () => {
@@ -164,7 +203,10 @@ export function createGenerationQueue<
       catch (error) { console.error("Applying a written SOP failed", error); }
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (job.attempts < MAX_ATTEMPTS) {
+      if (options.isFatal?.(error)) {
+        failAll(messageOf(error));
+        options.onFatal?.(error);
+      } else if (job.attempts < MAX_ATTEMPTS) {
         job.status = "queued";
         pending.unshift(job.sopId);
         report(job);
@@ -187,11 +229,11 @@ export function createGenerationQueue<
       state.attempts += 1;
       try {
         const result = await options.stream(
-          adapter.frontMatterRequest(options.getManual()),
+          adapter.frontMatterRequest!(options.getManual()),
           { signal: state.controller.signal, onPartial: () => {} },
         );
         if (state.controller.signal.aborted) break;
-        if (!adapter.isFrontMatterResult(result)) throw new Error("Unexpected result type.");
+        if (!adapter.isFrontMatterResult!(result)) throw new Error("Unexpected result type.");
         options.onFrontMatterDone?.(result);
         return;
       } catch (error) {
@@ -202,28 +244,23 @@ export function createGenerationQueue<
     if (state.controller.signal.aborted) options.onFrontMatterError?.(CANCELLED);
   }
 
-  for (const sopId of options.sopIds) {
-    if (jobs.has(sopId)) continue;
-    const job: Job = { sopId, attempts: 0, status: "queued" };
-    jobs.set(sopId, job);
-    pending.push(sopId);
-    report(job);
-  }
+  add(options.sopIds);
   if (!pending.length) openGate();
   pump();
 
   return {
-    cancel() {
-      if (gateTimer) clearTimeout(gateTimer);
-      gateTimer = undefined;
-      pending.length = 0;
-      frontMatter?.controller.abort();
-      for (const job of jobs.values()) {
-        if (job.status !== "queued" && job.status !== "writing") continue;
-        job.controller?.abort();
-        job.status = "failed";
-        report(job, { error: CANCELLED });
-      }
+    cancel() { failAll(CANCELLED); },
+    add(sopIds) {
+      add(sopIds);
+      pump();
+    },
+    drop(sopId) {
+      const job = jobs.get(sopId);
+      if (!job || (job.status !== "queued" && job.status !== "writing")) return;
+      jobs.delete(sopId);
+      const at = pending.indexOf(sopId);
+      if (at >= 0) pending.splice(at, 1);
+      job.controller?.abort();
     },
     retry(sopId: string) {
       const job = jobs.get(sopId);

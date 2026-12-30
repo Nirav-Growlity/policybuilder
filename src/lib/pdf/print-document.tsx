@@ -4,21 +4,29 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server.browser";
 import { chromium, type BrowserContext, type Page } from "playwright-core";
+import sharp from "sharp";
 import { PDFDocument, PDFArray, PDFDict, PDFName, PDFRef, rgb } from "pdf-lib";
+import { CoverLiveText } from "@/components/policy/cover-layers";
 import { PolicyCoverPreview, PolicyPreview } from "@/components/policy/policy-preview";
+import { coverFontFamilies } from "@/lib/cover-renderer";
+import { fontFaceCssFor } from "@/lib/document-fonts";
 import { getPolicyDocumentTheme, runningLogoFit } from "@/lib/document-themes";
 import { buildDocumentRenderModel, getRunningHeaderBrand, type AuthorApprovalRenderData } from "@/lib/document-render-model";
 import { A4, pageBorderAppliesToPage, pageBorderContentInsetMm, pageFooterVerticalShiftMm, pageHeaderLogoTopMm, pageHeaderMarginMm, pageMarginMm } from "@/lib/page-geometry";
-import { decodeLogoDataUrl, fitRunningLogo, prepareRunningLogo } from "@/lib/running-logo";
-import type { Policy, PageBorder, ThemeBackground } from "@/lib/types";
+import { decodeLogoDataUrl, fitRunningLogo, prepareRunningLogo, withTrimmedCoverLogos } from "@/lib/running-logo";
+import type { CoverComposition, Policy, PageBorder, ThemeBackground } from "@/lib/types";
 
 let pdfRenderQueue: Promise<void> = Promise.resolve();
-const customCoverCache = new Map<string, Promise<Uint8Array>>();
+const customCoverCache = new Map<string, Promise<CustomCover>>();
 const PDF_CONTEXT_TIMEOUT_MS = 20_000;
 const PDF_PAGE_TIMEOUT_MS = 30_000;
 const PDF_RENDER_TIMEOUT_MS = 65_000;
 const CUSTOM_COVER_RENDER_TIMEOUT_MS = 45_000;
 const PDF_CONTEXT_CLEANUP_TIMEOUT_MS = 2_000;
+/** Custom covers are captured at 288 dpi, so their text prints sharp. */
+const CUSTOM_COVER_SCALE = 3;
+/** Above this a capture holds a photo, which JPEG stores several times smaller. */
+const CUSTOM_COVER_PNG_LIMIT = 700_000;
 const pdfContextClosures = new WeakMap<BrowserContext, Promise<void>>();
 const pdfContextDirectories = new WeakMap<BrowserContext, string>();
 
@@ -42,7 +50,8 @@ function isRecoverablePdfBrowserError(error: unknown): boolean {
     || message.includes("Chromium context creation timed out");
 }
 
-async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<Buffer> {
+async function generatePreviewPdfNow(savedPolicy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<Buffer> {
+  const policy = await withTrimmedCoverLogos(savedPolicy);
   const model = buildDocumentRenderModel(policy, authorApproval);
   const theme = model.theme;
   const brand = getRunningHeaderBrand(policy.company);
@@ -51,10 +60,10 @@ async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorAppr
   const logoHeight = hasLogo ? logoFit.heightMm : 0;
   const horizontalMargin = pageMarginMm(theme.pageBorder);
   const topMargin = hasLogo ? pageHeaderMarginMm(theme.pageBorder, logoHeight) : horizontalMargin;
-  let customCoverData: Uint8Array | undefined;
+  let customCover: CustomCover | undefined;
   if (model.cover.composition) {
     try {
-      customCoverData = await getCachedCustomCoverPng(policy, model);
+      customCover = await getCachedCustomCover(policy, model);
     } catch (error) {
       // Keep PDF preview/export available if the optional full-bleed cover
       // raster takes too long. PolicyPreview will render the editable cover
@@ -62,7 +71,8 @@ async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorAppr
       console.warn("Custom cover rasterization failed; using the in-flow cover fallback.", error);
     }
   }
-  const customCoverPng = customCoverData ? `data:image/png;base64,${Buffer.from(customCoverData).toString("base64")}` : undefined;
+  const customCoverData = customCover?.picture;
+  const customCoverPng = customCoverData ? `data:image/${isJpeg(customCoverData) ? "jpeg" : "png"};base64,${Buffer.from(customCoverData).toString("base64")}` : undefined;
   // Blank margins are cropped so a left logo starts at the text margin, on the
   // standard cover and in the running header alike.
   const logoSource = brand.kind === "logo" ? decodeLogoDataUrl(brand.source) : null;
@@ -117,7 +127,7 @@ async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorAppr
         output = await page.pdf(printOptions);
         if (!output.length || output.subarray(0, 5).toString() !== "%PDF-") throw new Error("Invalid PDF output");
       }
-      return finalizePdf(output, theme.background, policy.company.companyLogo ? topMargin : 0, customCoverData, theme.pageBorder, theme.colors.primary);
+      return finalizePdf(output, theme.background, policy.company.companyLogo ? topMargin : 0, customCover, theme.pageBorder, theme.colors.primary);
     })(), PDF_RENDER_TIMEOUT_MS, () => { void closePdfContext(context); }, "PDF rendering timed out");
   } finally {
     await closePdfContext(context);
@@ -166,7 +176,10 @@ async function fillContentsPageNumbers(page: Page, printed: Uint8Array): Promise
   }
 }
 
-async function getCachedCustomCoverPng(policy: Policy, model: ReturnType<typeof buildDocumentRenderModel>): Promise<Uint8Array> {
+/** `words` is a one-page PDF with the cover's text at its place, to lie under the picture. */
+type CustomCover = { picture: Uint8Array; words?: Uint8Array };
+
+async function getCachedCustomCover(policy: Policy, model: ReturnType<typeof buildDocumentRenderModel>): Promise<CustomCover> {
   const key = JSON.stringify({
     cover: model.cover,
     theme: model.theme,
@@ -176,7 +189,7 @@ async function getCachedCustomCoverPng(policy: Policy, model: ReturnType<typeof 
   });
   const cached = customCoverCache.get(key);
   if (cached) return cached;
-  const pending = renderCustomCoverPng(policy).catch(error => {
+  const pending = renderCustomCover(policy, model.cover.composition!).catch(error => {
     customCoverCache.delete(key);
     throw error;
   });
@@ -185,9 +198,12 @@ async function getCachedCustomCoverPng(policy: Policy, model: ReturnType<typeof 
   return pending;
 }
 
-async function renderCustomCoverPng(policy: Policy): Promise<Uint8Array> {
+async function renderCustomCover(policy: Policy, composition: CoverComposition): Promise<CustomCover> {
+  const wordsMarkup = composition.authored
+    ? await inlinePublicAssets(renderToStaticMarkup(<><style>{fontFaceCssFor(coverFontFamilies(policy, composition))}</style><CoverLiveText composition={composition} policy={policy} /></>))
+    : undefined;
   const markup = await inlinePublicAssets(renderToStaticMarkup(<PolicyCoverPreview policy={policy} />));
-  const { context } = await createPdfContextWithTimeout();
+  const { context } = await createPdfContextWithTimeout(CUSTOM_COVER_SCALE);
   try {
     return await withTimeout((async () => {
       const page = await withTimeout(
@@ -200,6 +216,8 @@ async function renderCustomCoverPng(policy: Policy): Promise<Uint8Array> {
       await page.route(/^https?:/, route => route.abort());
       await page.setContent(`<!doctype html><html><head><meta charset="utf-8"/></head><body>${markup}<style>
         html,body { margin:0!important; padding:0!important; width:210mm; height:297mm; overflow:hidden; background:#fff; }
+        /* The preview fades in; a capture taken during that would print a faded cover. */
+        .policy-preview-document { animation:none!important; opacity:1!important; }
         .cover-preview-only { width:210mm!important; height:297mm!important; max-width:none!important; overflow:hidden!important; box-shadow:none!important; }
         .cover-preview-only > .policy-cover { width:210mm!important; height:297mm!important; min-height:297mm!important; max-height:297mm!important; overflow:hidden!important; }
         .cover-preview-only .policy-custom-cover { width:210mm!important; height:297mm!important; min-height:297mm!important; max-height:297mm!important; page-break-after:none!important; }
@@ -210,15 +228,23 @@ async function renderCustomCoverPng(policy: Policy): Promise<Uint8Array> {
       });
       const cover = page.locator(".policy-custom-cover");
       if (!(await cover.count())) throw new Error("Custom cover could not be rendered");
-      return await cover.screenshot({ type: "png" });
+      // A4 is not a whole number of pixels. Leave out the last, partly covered
+      // row and column, which would print as a pale line at the paper edge.
+      const wholePixels = (mm: number) => Math.floor(mm * 96 / 25.4 * CUSTOM_COVER_SCALE);
+      const png = await sharp(await cover.screenshot({ type: "png" })).extract({ left: 0, top: 0, width: wholePixels(210), height: wholePixels(297) }).png().toBuffer();
+      const picture = png.length > CUSTOM_COVER_PNG_LIMIT ? await sharp(png).jpeg({ quality: 90, chromaSubsampling: "4:4:4" }).toBuffer() : png;
+      if (!wordsMarkup) return { picture };
+      await page.setContent(`<!doctype html><html><head><meta charset="utf-8"/></head><body style="margin:0">${wordsMarkup}</body></html>`, { waitUntil: "load", timeout: 20000 });
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      return { picture, words: await page.pdf({ width: "210mm", height: "297mm", printBackground: false, pageRanges: "1" }) };
     })(), CUSTOM_COVER_RENDER_TIMEOUT_MS, () => { void closePdfContext(context); }, "Custom cover rasterization timed out");
   } finally {
     await closePdfContext(context);
   }
 }
 
-async function createPdfContextWithTimeout(): Promise<{ context: BrowserContext }> {
-  const pending = createPdfContext();
+async function createPdfContextWithTimeout(scale = 1): Promise<{ context: BrowserContext }> {
+  const pending = createPdfContext(scale);
   try {
     return await withTimeout(pending, PDF_CONTEXT_TIMEOUT_MS, () => undefined, "Chromium context creation timed out");
   } catch (error) {
@@ -269,11 +295,11 @@ function withSerializedPdfRender<T>(render: () => Promise<T>): Promise<T> {
   return previous.then(render).finally(release);
 }
 
-async function createPdfContext(): Promise<{ context: BrowserContext }> {
+async function createPdfContext(deviceScaleFactor: number): Promise<{ context: BrowserContext }> {
   const userDataDir = path.join(tmpdir(), `policycraft-pdf-${randomUUID()}`);
   try {
     const launch = await getChromeLaunchOptions();
-    const context = await chromium.launchPersistentContext(userDataDir, { ...launch, headless: true, timeout: 15000 });
+    const context = await chromium.launchPersistentContext(userDataDir, { ...launch, headless: true, timeout: 15000, deviceScaleFactor });
     pdfContextDirectories.set(context, userDataDir);
     return { context };
   } catch (error) {
@@ -322,14 +348,22 @@ function paintPageBackground(pdf: PDFDocument, background: ThemeBackground, cove
 /** Paint the saved cover over the complete first PDF page, including print margins and furniture. */
 export async function applyCustomCoverPage(bytes: Uint8Array, coverData: Uint8Array): Promise<Buffer> {
   const pdf = await PDFDocument.load(bytes);
-  await drawCustomCover(pdf, coverData);
+  await drawCustomCover(pdf, { picture: coverData });
   return Buffer.from(await pdf.save());
 }
 
-async function drawCustomCover(pdf: PDFDocument, coverData: Uint8Array): Promise<void> {
+function isJpeg(data: Uint8Array): boolean {
+  return data[0] === 0xff && data[1] === 0xd8;
+}
+
+async function drawCustomCover(pdf: PDFDocument, { picture, words }: CustomCover): Promise<void> {
   const page = pdf.getPages()[0];
   if (!page) return;
-  const image = await pdf.embedPng(coverData);
+  if (words) {
+    const [text] = await pdf.embedPdf(words, [0]);
+    page.drawPage(text, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
+  }
+  const image = await (isJpeg(picture) ? pdf.embedJpg(picture) : pdf.embedPng(picture));
   page.drawImage(image, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
 }
 
@@ -350,12 +384,12 @@ function drawPageBorders(pdf: PDFDocument, border: PageBorder, primary: string):
   }
 }
 
-async function finalizePdf(bytes: Uint8Array, background: ThemeBackground, coverHeaderMm: number, coverData: Uint8Array | undefined, border: PageBorder, primary: string): Promise<Buffer> {
+async function finalizePdf(bytes: Uint8Array, background: ThemeBackground, coverHeaderMm: number, cover: CustomCover | undefined, border: PageBorder, primary: string): Promise<Buffer> {
   const shouldPaintBackground = !(background.kind === "solid" && background.color.toUpperCase() === "#FFFFFF" && !coverHeaderMm);
-  if (!shouldPaintBackground && !coverData && !border.enabled) return Buffer.from(bytes);
+  if (!shouldPaintBackground && !cover && !border.enabled) return Buffer.from(bytes);
   const pdf = await PDFDocument.load(bytes);
   if (shouldPaintBackground) paintPageBackground(pdf, background, coverHeaderMm);
-  if (coverData) await drawCustomCover(pdf, coverData);
+  if (cover) await drawCustomCover(pdf, cover);
   if (border.enabled) drawPageBorders(pdf, border, primary);
   return Buffer.from(await pdf.save());
 }
@@ -370,7 +404,7 @@ async function getChromeLaunchOptions(): Promise<{ executablePath: string; args?
   return { executablePath: await findChrome() };
 }
 
-async function findChrome(): Promise<string> {
+export async function findChrome(): Promise<string> {
   const candidates = process.env.POLICY_PDF_CHROME_PATH ? [process.env.POLICY_PDF_CHROME_PATH] : ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe", "/usr/bin/chromium", "/usr/bin/google-chrome"];
   for (const candidate of candidates) { try { await access(candidate); return candidate; } catch { /* next browser */ } }
   throw new Error("Set POLICY_PDF_CHROME_PATH to an installed Chromium browser.");

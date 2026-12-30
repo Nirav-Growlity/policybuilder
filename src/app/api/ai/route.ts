@@ -4,6 +4,7 @@ import { buildTemplateContext } from "@/lib/ai/template-context";
 import { buildImportedPolicyContext } from "@/lib/ai/imported-policy-context";
 import { blockFormatNote, editPromptBody, editSourceText, isEditableTextType, parseBlockFormat, parseEdit, textSectionName } from "@/lib/ai/policy-edit";
 import { getQuantitativeYearOptions, REPORTING_FREQUENCY, TARGET_PERIOD } from "@/lib/quantitative";
+import { dropEmptyRows, oneRowPrompt, parseRowSettings, rowEditPrompt, type SentRow } from "@/lib/ai/topic-prompts";
 import { finalizeModelOutput } from "@/lib/ai/finalize-output";
 import { REVIEW_EDIT_RULE, focusTopicGuidance, qualitativeToneRule, reviewPromptInstruction, sdgPromptRule } from "@/lib/ai/prompt-rules";
 import { getPolicyProfile, POLICY_PROFILES } from "@/lib/constants";
@@ -46,7 +47,7 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
 
   const activeArea = ctx.areaName
     || (ctx.type === "qualitative" ? p.focusAreas[ctx.areaIndex ?? 0] : undefined)
-    || (["quantitative", "quantitative-refine"].includes(ctx.type) ? p.quantitative[ctx.areaIndex ?? 0]?.area : undefined);
+    || (ctx.type === "quantitative" ? p.quantitative[ctx.areaIndex ?? 0]?.area : undefined);
   const templateReferences = buildTemplateContext({
     policyType: p.policyType,
     requestType: ctx.type,
@@ -54,9 +55,10 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
   });
   // An edit changes what is already written, so the "only new points" and quantity rules below do not apply.
   const current = ctx.edit ? editSourceText(ctx.existingContent) : "";
+  const currentRows = ctx.edit && Array.isArray(ctx.existingContent) ? ctx.existingContent as SentRow[] : [];
   // The imported policy guides new writing. It is withheld from a real edit: the text being edited
   // may itself have been loaded from that document, and "preserve the source" would echo it back.
-  const importedReference = buildImportedPolicyContext(ctx.referencePolicy, ctx.type, ctx.edit && current ? ctx.edit : undefined);
+  const importedReference = buildImportedPolicyContext(ctx.referencePolicy, ctx.type, ctx.edit && (current || currentRows.length) ? ctx.edit : undefined);
   const co = p.company;
   const classificationContext = getCompanyClassificationContext(co);
   const SYSTEM = SYSTEM_BASE;
@@ -89,6 +91,20 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
       }`
     : "";
 
+  if (ctx.type === "qualitative" || ctx.type === "quantitative") {
+    const topic = { kind: ctx.type, policyType: p.policyType, area: activeArea || "this topic", subject: `a ${profile.label} of ${company}`, quantitativeRules, targetShape };
+    if (ctx.edit && currentRows.length) {
+      return { system: SYSTEM, context: CONTEXT, user: rowEditPrompt({ ...topic, edit: ctx.edit, rows: currentRows }) };
+    }
+    if (ctx.single) {
+      return {
+        system: SYSTEM,
+        context: CONTEXT,
+        user: oneRowPrompt({ ...topic, others: Array.isArray(ctx.existingContent) ? ctx.existingContent : [], instruction: ctx.customPrompt, settings: ctx.rowSettings }),
+      };
+    }
+  }
+
   if (ctx.edit && current) {
     if (ctx.type === "custom-block") {
       const format = parseBlockFormat(ctx.blockFormat);
@@ -103,25 +119,6 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
         system: SYSTEM,
         context: CONTEXT,
         user: `Edit the ${textSectionName(ctx.type)} section of a ${profile.label} of ${company}.\n\n${editPromptBody(ctx.edit, "section text", current)}${ctx.type === "review" ? `\n${REVIEW_EDIT_RULE}` : ""}\nReturn JSON: {"text": "..."}`,
-      };
-    }
-    if (ctx.type === "qualitative") {
-      const area = p.focusAreas[ctx.areaIndex ?? 0] || "this focus area";
-      return {
-        system: SYSTEM,
-        context: CONTEXT,
-        user: `Edit one qualitative objective for "${area}" in a ${profile.label} of ${company}.\n\n${editPromptBody(ctx.edit, "objective", current)}${qualitativeToneRule(ctx.edit)}${ctx.edit.action === "grammar" ? "" : focusTopicGuidance(p.policyType, area, "qualitative")}\nReturn JSON with exactly one objective: {"objectives": ["..."]}`,
-      };
-    }
-    if (ctx.type === "quantitative-refine") {
-      const area = ctx.areaName || p.quantitative[ctx.areaIndex ?? 0]?.area || "this area";
-      const rules = ctx.edit.action === "grammar"
-        ? "Return the target's baseline, deadline and reportingFrequency exactly as they are."
-        : quantitativeRules;
-      return {
-        system: SYSTEM,
-        context: CONTEXT,
-        user: `Edit one quantitative target for "${area}" in a ${profile.label} of ${company}. The full current target is ${JSON.stringify(ctx.existingContent)}.\n\n${editPromptBody(ctx.edit, "target sentence", current)}\n${rules}\nReturn JSON with exactly one target: {"targets": [${targetShape}]}`,
       };
     }
   }
@@ -167,14 +164,6 @@ function buildPrompt(ctx: AIContext): { user: string; system: string; context: s
         system: SYSTEM,
         context: CONTEXT,
         user: `Write 3 quantitative targets for the user-defined topic "${area}" in a ${profile.label} of ${company}. ${quantitativeRules}${focusTopicGuidance(p.policyType, area, "quantitative")}${customStr}\nReturn JSON: {"targets": [${targetShape}]}`,
-      };
-    }
-    case "quantitative-refine": {
-      const area = ctx.areaName || p.quantitative[ctx.areaIndex ?? 0]?.area || "this area";
-      return {
-        system: SYSTEM,
-        context: CONTEXT,
-        user: `Refine this single quantitative target for "${area}" in a ${profile.label} of ${company}: ${JSON.stringify(ctx.existingContent)}. Preserve the user's intent while making it specific and measurable. ${quantitativeRules}${customStr}\nReturn JSON: {"targets": [${targetShape}]}`,
       };
     }
     case "sdg": {
@@ -264,6 +253,13 @@ export async function POST(req: NextRequest) {
     const edit = parseEdit(ctx.edit);
     if (!edit) return NextResponse.json({ error: "Unsupported AI edit." }, { status: 400 });
     ctx = { ...ctx, edit };
+  }
+  ctx = { ...ctx, existingContent: dropEmptyRows(ctx.existingContent), rowSettings: parseRowSettings(ctx.rowSettings) };
+  if (ctx.edit && Array.isArray(ctx.existingContent)) {
+    const rows: Partial<SentRow>[] = ctx.existingContent;
+    if (!rows.length || !rows.every((row) => typeof row?.id === "string" && typeof row.text === "string")) {
+      return NextResponse.json({ error: "There is no text to edit yet." }, { status: 400 });
+    }
   }
   // The section title and block format come from the browser and are put in the prompt, so bound them.
   if (ctx.type === "custom-block") {

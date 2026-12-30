@@ -49,9 +49,8 @@ test("a custom block's format is validated and lists are told to carry no marker
   assert.match(blockFormatNote("numbered"), /numbered list/);
 });
 
-test("the edit source is a section's text or one target's sentence", () => {
+test("the edit source is a section's text, not a list of rows", () => {
   assert.equal(editSourceText("  Text  "), "Text");
-  assert.equal(editSourceText({ target: "Cut waste by 20%.", baseline: "FY 2024-25" }), "Cut waste by 20%.");
   assert.equal(editSourceText(["a", "b"]), "");
 });
 

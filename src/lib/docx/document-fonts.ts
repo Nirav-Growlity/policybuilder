@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import JSZip from "jszip";
+import { COVER_DISPLAY_WORD_SLOTS } from "../cover-display-font-library";
 import { LIBRARY_WORD_SLOTS } from "../document-font-library";
 
 // Static faces built by scripts/build-document-fonts.py. "bold" carries the
@@ -26,6 +27,7 @@ const FONT_FACES: Record<string, readonly FontSlot[]> = {
   "IBM Plex Mono": ["regular", "bold"],
   "JetBrains Mono": ["regular", "bold"],
   ...LIBRARY_WORD_SLOTS,
+  ...COVER_DISPLAY_WORD_SLOTS,
 };
 const EMBED_ELEMENTS: Record<Exclude<FontSlot, "regular">, string> = { bold: "w:embedBold", italic: "w:embedItalic", "bold-italic": "w:embedBoldItalic" };
 const FONT_RELATIONSHIP = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/font";
@@ -35,7 +37,7 @@ function fontFile(family: string, slot: FontSlot) {
 }
 
 function embeddableFamilies(families: string[]) {
-  return [...new Set(families)].filter(name => FONT_FACES[name]);
+  return [...new Set(families)].filter(name => Object.hasOwn(FONT_FACES, name));
 }
 
 /** Regular faces for the docx `fonts` option, which can only embed one face per family. */
@@ -44,7 +46,7 @@ export async function embeddedDocumentFonts(families: string[]) {
 }
 
 // ECMA-376 Part 1, 17.8.1: XOR the first 32 bytes with the key's bytes in reverse order.
-function obfuscateFont(data: Buffer, fontKey: string) {
+export function obfuscateFont(data: Buffer, fontKey: string) {
   const key = fontKey.replaceAll("-", "").match(/../g)!.map(byte => parseInt(byte, 16)).reverse();
   const out = Buffer.from(data);
   for (let i = 0; i < 32; i++) out[i] ^= key[i % key.length];

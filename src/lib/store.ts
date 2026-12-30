@@ -10,14 +10,28 @@ import { normalizePolicyCovers } from "./cover-composition";
 import { initializeFocusAreaCatalogFromDefaults } from "./focus-area-catalog";
 import { normalizePolicyRevisionHistory } from "./revision-history";
 import { policyCraftBuilderStorage } from "./policycraft-builder-storage";
+import { beginPolicySetup } from "./policy-setup-session";
 import { initialPolicy } from "./initial-policy";
 export { initialPolicy } from "./initial-policy";
+
+export type CoverEditorRequest = {
+  variant: "manual" | "ai";
+  composition?: CoverComposition;
+  requestId: string;
+  /** Set for an edit begun in Design: the step Design was open over. Closing the editor goes back there. */
+  openedOver?: StepId;
+};
 
 interface BuilderState {
   step: StepId;
   policy: Policy;
   importedPolicy: ImportedPolicyContext | null;
-  coverEditorRequest: { variant: "manual" | "ai"; composition?: CoverComposition; requestId: string } | null;
+  /** The cover being edited, from the click on Edit until the editor closes. */
+  coverEditorRequest: CoverEditorRequest | null;
+  /** The editor has been open for this document, so no AI cover is made without asking. */
+  coverEditorOpened: boolean;
+  /** The last edit begun in Design that has ended. A new one brings Design back. */
+  backInDesign: string | null;
   aiCoverGenerationCount: number;
   isAICoverGenerating: boolean;
   includeAuthorSignature: boolean;
@@ -35,10 +49,14 @@ interface BuilderState {
   setImportedPolicy: (reference: ImportedPolicyContext) => void;
   clearImportedPolicy: () => void;
   requestCoverEdit: (variant: "manual" | "ai", composition?: CoverComposition) => void;
+  /** The same from Design, which the editor returns to. */
+  requestCoverEditFromDesign: (variant: "manual" | "ai", composition?: CoverComposition) => void;
   clearCoverEditorRequest: () => void;
   beginAICoverGeneration: () => void;
   endAICoverGeneration: () => void;
   startPolicy: (type: PolicyType) => void;
+  /** The new policy these choices are being made for, until it is created. Null once a saved policy is open. */
+  setup: { type: PolicyType; id: string } | null;
   reset: () => void;
   loadSample: () => void;
 }
@@ -47,13 +65,19 @@ export function getStepOrder(policy: Policy): StepId[] {
   return getWorkflowSteps(policy);
 }
 
+/** The step to save. The one the cover editor borrowed from Design is not where the user was. */
+export const stepToKeep = ({ step, coverEditorRequest }: Pick<BuilderState, "step" | "coverEditorRequest">): StepId => coverEditorRequest?.openedOver ?? step;
+
 export const useBuilder = create<BuilderState>()(
   persist(
     (set, get) => ({
       step: "structure",
       policy: initialPolicy(),
+      setup: null,
       importedPolicy: null,
       coverEditorRequest: null,
+      coverEditorOpened: false,
+      backInDesign: null,
       aiCoverGenerationCount: 0,
       isAICoverGenerating: false,
       includeAuthorSignature: false,
@@ -70,16 +94,17 @@ export const useBuilder = create<BuilderState>()(
       },
       setAuthorSignatureUpdatedAt: (updatedAt) => set({ authorSignatureUpdatedAt: updatedAt }),
       hydrated: false,
-      setStep: (s) => set({ step: s }),
+      // The cover editor lives on the export step, so leaving that step closes it.
+      setStep: (s) => set({ step: s, ...(s === "export" ? {} : { coverEditorRequest: null }) }),
       next: () => {
         const order = getStepOrder(get().policy);
         const i = order.indexOf(get().step);
-        if (i < order.length - 1) set({ step: order[i + 1] });
+        if (i < order.length - 1) get().setStep(order[i + 1]);
       },
       prev: () => {
         const order = getStepOrder(get().policy);
         const i = order.indexOf(get().step);
-        if (i > 0) set({ step: order[i - 1] });
+        if (i > 0) get().setStep(order[i - 1]);
       },
       updatePolicy: (updater) => {
         const current = get().policy;
@@ -92,12 +117,15 @@ export const useBuilder = create<BuilderState>()(
       setPolicy: (p) => {
         const next = normalizePolicyRevisionHistory(normalizePolicyStructure(normalizePolicyQuantitative(initializeFocusAreaCatalogFromDefaults(p))));
         Object.assign(next, normalizePolicyCovers(next));
-        set({ policy: next, includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null });
+        // Another document is open now, so an edit of the previous one's cover is over.
+        set({ policy: next, setup: null, coverEditorRequest: null, coverEditorOpened: false, includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null });
       },
       setImportedPolicy: (reference) => set({ importedPolicy: reference }),
       clearImportedPolicy: () => set({ importedPolicy: null }),
-      requestCoverEdit: (variant, composition) => set({ coverEditorRequest: { variant, composition, requestId: crypto.randomUUID() } }),
-      clearCoverEditorRequest: () => set({ coverEditorRequest: null }),
+      requestCoverEdit: (variant, composition) => set({ coverEditorRequest: { variant, composition, requestId: crypto.randomUUID() }, coverEditorOpened: true }),
+      // The editor lives on the export step, so that step is only borrowed here.
+      requestCoverEditFromDesign: (variant, composition) => set((state) => ({ coverEditorRequest: { variant, composition, requestId: crypto.randomUUID(), openedOver: state.step }, coverEditorOpened: true, step: "export" })),
+      clearCoverEditorRequest: () => set(({ coverEditorRequest: ended }) => ({ coverEditorRequest: null, ...(ended?.openedOver ? { step: ended.openedOver, backInDesign: ended.requestId } : {}) })),
       beginAICoverGeneration: () => set((state) => {
         const aiCoverGenerationCount = state.aiCoverGenerationCount + 1;
         return { aiCoverGenerationCount, isAICoverGenerating: aiCoverGenerationCount > 0 };
@@ -118,8 +146,10 @@ export const useBuilder = create<BuilderState>()(
         }));
         set({
           policy,
+          setup: { type, id: beginPolicySetup() },
           importedPolicy: null,
           coverEditorRequest: null,
+          coverEditorOpened: false,
           step: "structure",
           includeAuthorSignature: false,
           authorSignatureChoiceMade: false,
@@ -127,16 +157,16 @@ export const useBuilder = create<BuilderState>()(
           authorSignatureUpdatedAt: null,
         });
       },
-      reset: () => set({ policy: normalizePolicyRevisionHistory(initialPolicy()), importedPolicy: null, coverEditorRequest: null, step: "structure", includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null }),
+      reset: () => set({ policy: normalizePolicyRevisionHistory(initialPolicy()), importedPolicy: null, coverEditorRequest: null, coverEditorOpened: false, step: "structure", includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null }),
       loadSample: () => {
         const sample = makeSamplePolicy();
-        set({ policy: normalizePolicyRevisionHistory(normalizePolicyQuantitative(sample)), coverEditorRequest: null, step: "structure", includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null });
+        set({ policy: normalizePolicyRevisionHistory(normalizePolicyQuantitative(sample)), coverEditorRequest: null, coverEditorOpened: false, step: "structure", includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null });
       },
     }),
     {
       name: "policycraft-builder-v1",
       storage: createJSONStorage(() => policyCraftBuilderStorage.storage),
-      partialize: (s) => ({ step: s.step, policy: s.policy, importedPolicy: s.importedPolicy }),
+      partialize: (s) => ({ step: stepToKeep(s), policy: s.policy, importedPolicy: s.importedPolicy, setup: s.setup }),
       onRehydrateStorage: () => (state) => {
         if (state) {
           state.policy = normalizePolicyRevisionHistory(normalizePolicyStructure(normalizePolicyQuantitative(initializeFocusAreaCatalogFromDefaults(state.policy))));

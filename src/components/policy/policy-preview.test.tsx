@@ -6,7 +6,10 @@ import { chromium } from "playwright-core";
 import sharp from "sharp";
 import postcss from "postcss";
 import { PolicyCoverPreview, PolicyPreview } from "./policy-preview";
+import { CoverPage } from "./cover-layers";
+import { normalizeCoverComposition } from "../../lib/cover-composition";
 import { createAICoverComposition, fallbackAICoverLayout } from "../../lib/ai/cover";
+import { savedAICover } from "../../scripts/saved-ai-cover";
 import { templatePreviewPolicy } from "../../lib/sample-policies";
 import { createPrintDocument } from "../../lib/pdf/print-document";
 import { buildDocumentRenderModel } from "../../lib/document-render-model";
@@ -183,6 +186,10 @@ test("cover-only preview renders the standard policy cover", () => {
   assert.match(markup, /policy-cover-company/);
   assert.doesNotMatch(markup, /alt="Company logo"/);
   assert.doesNotMatch(markup, /DOCUMENT NO\.|EFFECTIVE DATE|NEXT REVIEW|REVISION/);
+  assert.match(markup, /<h1>Environmental Policy<\/h1><div class="policy-cover-details"><p>Effective date: [^<]+<\/p><p>Revision no\.: [^<]+<\/p><\/div>/);
+  policy.company.effectiveDate = "";
+  policy.company.revNum = "";
+  assert.doesNotMatch(renderToStaticMarkup(React.createElement(PolicyCoverPreview, { policy })), /class="policy-cover-details"/);
 });
 
 test("standard cover shows the company logo instead of the company name", () => {
@@ -200,9 +207,11 @@ test("standard cover shows the company logo instead of the company name", () => 
 
   assert.match(markup, /alt="Company logo"/);
   assert.match(markup, /Environmental Policy/);
-  assert.doesNotMatch(markup, /Company Name Must Be Hidden|COVER-DOC-771|COVER-DATE-772|COVER-REV-773|COVER-REVIEW-774/);
+  assert.doesNotMatch(markup, /Company Name Must Be Hidden|COVER-DOC-771|COVER-REVIEW-774/);
+  assert.match(markup, /Effective date: COVER-DATE-772/);
+  assert.match(markup, /Revision no\.: COVER-REV-773/);
   assert.match(printDocument, /alt="Company logo"/);
-  assert.doesNotMatch(printDocument, /COVER-DOC-771|COVER-DATE-772|COVER-REV-773|COVER-REVIEW-774/);
+  assert.doesNotMatch(printDocument, /COVER-DOC-771|COVER-REVIEW-774/);
 });
 
 test("the PDF export's prepared logo replaces the upload on the standard cover only", () => {
@@ -215,7 +224,7 @@ test("the PDF export's prepared logo replaces the upload on the standard cover o
   assert.match(cover({}), /src="data:image\/png;base64,upload"/);
 });
 
-test("saved custom covers render only the company brand and policy title", () => {
+test("saved custom covers render only the brand, policy title, effective date and revision", () => {
   const policy = templatePreviewPolicy("standard-pack", "environmental");
   policy.company.companyLogo = "";
   policy.company.name = "Cover Company Fallback";
@@ -223,7 +232,7 @@ test("saved custom covers render only the company brand and policy title", () =>
   policy.company.effectiveDate = "CUSTOM-DATE-882";
   policy.company.revNum = "CUSTOM-REV-883";
   policy.company.reviewDate = "CUSTOM-REVIEW-884";
-  const composition = createAICoverComposition(policy, "data:image/png;base64,background", fallbackAICoverLayout());
+  const composition = savedAICover("data:image/png;base64,background");
   const nameLayer = composition.elements.find((element) => element.type === "text" && element.content.kind === "binding" && element.content.binding === "companyName");
   assert.ok(nameLayer?.type === "text");
   composition.elements.push(
@@ -240,16 +249,18 @@ test("saved custom covers render only the company brand and policy title", () =>
 
   assert.deepEqual(policy.coverComposition, savedComposition);
   assert.equal(model.cover.composition?.elements.some((element) => element.type === "image" && /saved-decoration/.test(element.id)), true);
-  assert.deepEqual(model.cover.composition?.elements.filter((element) => element.type === "text").map((element) => element.type === "text" && element.content.kind === "binding" ? element.content.binding : "literal").sort(), ["companyName", "policyTitle"]);
+  assert.deepEqual(model.cover.composition?.elements.filter((element) => element.type === "text").map((element) => element.type === "text" && element.content.kind === "binding" ? element.content.binding : "literal").sort(), ["companyName", "effectiveDate", "policyTitle", "revision"]);
+  assert.match(markup, /Effective date: CUSTOM-DATE-882/);
+  assert.match(markup, /Revision no\.: CUSTOM-REV-883/);
   assert.match(markup, /Cover Company Fallback/);
   assert.match(markup, /Environmental Policy/);
   assert.match(markup, /Decorative artwork/);
-  assert.doesNotMatch(markup, /CUSTOM-DOC-881|CUSTOM-DATE-882|CUSTOM-REV-883|CUSTOM-REVIEW-884|REVISION 99|Metadata divider/);
+  assert.doesNotMatch(markup, /CUSTOM-DOC-881|CUSTOM-REVIEW-884|REVISION 99|Metadata divider/);
 });
 
 test("cover-only preview renders the active AI cover composition", () => {
   const policy = templatePreviewPolicy("standard-pack", "environmental");
-  policy.aiCoverComposition = createAICoverComposition(policy, "data:image/png;base64,art", fallbackAICoverLayout(), { titleColor: "#27C5EC", brandColor: "#FFFFFF", headingFontFamily: "Fraunces", bodyFontFamily: "Public Sans" });
+  policy.aiCoverComposition = savedAICover("data:image/png;base64,art", { titleColor: "#27C5EC" });
   policy.activeCoverVariant = "ai";
   const markup = renderToStaticMarkup(React.createElement(PolicyCoverPreview, { policy }));
   assert.match(markup, /data-cover-mode="custom"/);
@@ -695,4 +706,42 @@ test("the preview running logo uses the same 46 x 12 mm box as the exports", () 
   assert.match(markup, /--doc-running-logo-width:174px/);
   assert.match(markup, /--doc-running-logo-height:45px/);
   assert.match(markup, /\.policy-running-header-brand img \{[^}]*max-width: var\(--doc-running-logo-width\); max-height: var\(--doc-running-logo-height\)/);
+});
+
+test("an authored cover draws shapes, gradients, overlay, radius and aligned text without the preview stylesheet", () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  const base = { rotation: 0, opacity: 1, visible: true, locked: false };
+  const composition = normalizeCoverComposition({
+    schemaVersion: 1, authored: true, sourceTemplateId: "ai-generated",
+    background: { color: "#FFFFFF", gradient: { from: "#112233", to: "#445566", angle: 30 }, overlay: { color: "#000000", opacity: 0.5, from: "bottom" } },
+    elements: [
+      { ...base, id: "box", type: "shape", shape: "rectangle", fill: null, gradient: { from: "#AA0000", to: "#00AA00", angle: 90 }, stroke: "#123456", strokeWidth: 2, cornerRadius: 3, x: 10, y: 10, width: 50, height: 20, zIndex: 1 },
+      { ...base, id: "tri", type: "shape", shape: "triangle", fill: "#F2C14E", stroke: null, x: 10, y: 40, width: 50, height: 20, zIndex: 2 },
+      { ...base, id: "dot", type: "shape", shape: "ellipse", fill: "#E4572E", stroke: null, x: 80, y: 40, width: 20, height: 20, zIndex: 3 },
+      { ...base, id: "rule", type: "shape", shape: "line", fill: null, stroke: "#FFFFFF", strokeWidth: 1, x: 10, y: 70, width: 50, height: 4, zIndex: 4 },
+      { ...base, id: "photo", type: "image", assetId: "photo-id", cornerRadius: 21, x: 100, y: 100, width: 50, height: 50, zIndex: 5 },
+      { ...base, id: "note", type: "text", x: 10, y: 200, width: 100, height: 40, zIndex: 6, verticalAlign: "bottom", uppercase: true, shadow: true, fontFamily: "Source Serif 4", content: { kind: "literal", text: "Own words" } },
+    ],
+  })!;
+  const page = renderToStaticMarkup(React.createElement(CoverPage, { composition, policy, thumbnail: true }));
+  assert.match(page, /linear-gradient\(30deg, #112233, #445566\)/);
+  assert.match(page, /linear-gradient\(to top, rgba\(0, 0, 0, 0\.5\), rgba\(0, 0, 0, 0\) 70%\)/);
+  for (const tag of ["rect", "polygon", "ellipse", "line"]) assert.match(page, new RegExp(`<${tag} `));
+  const gradientId = page.match(/<linearGradient id="([^"]+)"/)![1];
+  assert.ok(page.includes(`fill="url(#${gradientId})"`));
+  assert.match(page, /border-radius:10cqw/);
+  assert.match(page, /cover-assets\/photo-id\?thumb=1/);
+  assert.match(page, /padding-top:[\d.]+cqw[^"]*font-family:&quot;Source Serif 4&quot;[^"]*text-shadow:[^"]*">OWN WORDS</);
+  assert.match(page, /container-type:inline-size/);
+  assert.doesNotMatch(page, /<style/);
+  const preview = renderToStaticMarkup(React.createElement(PolicyCoverPreview, { policy: { ...policy, coverComposition: composition, activeCoverVariant: "manual" } }));
+  assert.match(preview, /OWN WORDS/);
+  assert.match(preview, /class="policy-custom-cover-shape"/);
+  assert.doesNotMatch(preview, /Effective date:/, "an authored cover prints only what it holds");
+});
+
+test("the standard cover shows the logo without its padding, as the PDF prints it", () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  policy.company.companyLogo = "data:image/png;base64,AA==";
+  assert.match(renderToStaticMarkup(<PolicyCoverPreview policy={policy} />), /<img[^>]*data-trim-logo[^>]*class="policy-cover-logo/);
 });

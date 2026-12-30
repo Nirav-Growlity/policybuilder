@@ -45,7 +45,7 @@ async function previewForAnalysis(png: Buffer): Promise<CoverPreview> {
 }
 
 async function analyzeLayout(preview: CoverPreview, context: string): Promise<AICoverLayoutSuggestion> {
-  const prompt = buildAICoverLayoutPrompt(context);
+  const prompt = buildAICoverLayoutPrompt(context, false);
   try {
     const { text } = await createClaudeText({ system: prompt.system, user: prompt.user, images: [preview], maxTokens: 2_000, effort: "low" });
     return text.trim() ? normalizeAICoverLayout(JSON.parse(cleanJsonText(text))) : fallbackAICoverLayout();
@@ -57,7 +57,7 @@ async function analyzeLayout(preview: CoverPreview, context: string): Promise<AI
 
 async function analyzeDesign(manual: CoverManual, preview: CoverPreview, context: string, layout: AICoverLayoutSuggestion): Promise<AICoverDesign> {
   const fallback = fallbackSopCoverDesign(manual);
-  const prompt = buildAICoverDesignPrompt(context, layout);
+  const prompt = buildAICoverDesignPrompt(context, layout, false);
   try {
     const { text } = await createClaudeText({ system: prompt.system, user: prompt.user, images: [preview], maxTokens: 2_000, effort: "low" });
     return text.trim() ? normalizeAICoverDesign(JSON.parse(cleanJsonText(text)), fallback) : fallback;

@@ -90,9 +90,9 @@ export function Segmented<T extends string>({ label, value, options, onChange, i
 }
 
 /** On/off switch with a spring-loaded knob. */
-export function Switch({ label, checked, onChange, describedBy }: { label: string; checked: boolean; onChange: (checked: boolean) => void; describedBy?: string }) {
+export function Switch({ label, checked, onChange, describedBy, disabled }: { label: string; checked: boolean; onChange: (checked: boolean) => void; describedBy?: string; disabled?: boolean }) {
   return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} aria-describedby={describedBy} onClick={() => onChange(!checked)} className={styles.switch} data-on={checked || undefined}>
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} aria-describedby={describedBy} disabled={disabled} onClick={() => onChange(!checked)} className={styles.switch} data-on={checked || undefined}>
       <motion.span layout transition={SPRING} className={styles.switchKnob} />
     </button>
   );

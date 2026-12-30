@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import sharp from "sharp";
 import type { runningLogoFit } from "./document-themes";
+import { LOGO_ANALYSIS_EDGE, logoArtworkArea } from "./logo-artwork";
+import type { CoverComposition, Policy } from "./types";
 
 /**
  * The logo as the Typst, Chromium and Word renderers draw it in the running
@@ -21,14 +23,6 @@ export type RunningLogo = {
 
 export type LogoSource = { content: Buffer; mime: string };
 
-const ANALYSIS_EDGE = 1600;
-const ALPHA_BLANK = 8;
-// Pale grey artwork (#E6E6E6 is 25 from white) must survive; JPEG paper is noisier than PNG's.
-const COLOUR_BLANK = 12;
-const COLOUR_BLANK_JPEG = 20;
-const CORNER_MATCH = 24;
-const NEAR_WHITE = 235;
-const MIN_SAVING = 0.02;
 const CACHE_SIZE = 16;
 
 const cache = new Map<string, Promise<RunningLogo>>();
@@ -70,37 +64,6 @@ async function prepare(source: LogoSource): Promise<RunningLogo> {
   }
 }
 
-type Pixels = { data: Buffer; width: number; height: number };
-
-/** The artwork's bounding box on a downscaled copy, or null when there is nothing to crop. */
-function artworkBounds({ data, width, height }: Pixels, colourBlank: number) {
-  const at = (x: number, y: number) => (y * width + x) * 4;
-  const corners = [at(0, 0), at(width - 1, 0), at(0, height - 1), at(width - 1, height - 1)];
-  const transparent = corners.filter((index) => data[index + 3] <= ALPHA_BLANK).length;
-  const differs = (index: number, reference: number) => Math.max(...[0, 1, 2].map((channel) => Math.abs(data[index + channel] - data[reference + channel])));
-  let isArtwork: (index: number) => boolean;
-  if (transparent >= 3) {
-    isArtwork = (index) => data[index + 3] > ALPHA_BLANK;
-  } else if (transparent === 0 && corners.every((corner) => differs(corner, corners[0]) <= CORNER_MATCH && [0, 1, 2].every((channel) => data[corner + channel] >= NEAR_WHITE))) {
-    // White paper round the artwork is padding; a coloured plate is part of the logo and keeps its edges.
-    const reference = corners[0];
-    isArtwork = (index) => data[index + 3] > ALPHA_BLANK && differs(index, reference) > colourBlank;
-  } else {
-    return null;
-  }
-  let left = width, top = height, right = -1, bottom = -1;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (!isArtwork(at(x, y))) continue;
-      if (x < left) left = x;
-      if (x > right) right = x;
-      if (y < top) top = y;
-      bottom = y;
-    }
-  }
-  return right < 0 ? null : { left, top, right, bottom };
-}
-
 async function trimRaster(source: LogoSource): Promise<Omit<RunningLogo, "scalable"> | null> {
   const metadata = await sharp(source.content).metadata();
   if (!metadata.width || !metadata.height) return null;
@@ -109,21 +72,12 @@ async function trimRaster(source: LogoSource): Promise<Omit<RunningLogo, "scalab
   const fullWidth = turned ? metadata.height : metadata.width;
   const fullHeight = turned ? metadata.width : metadata.height;
   // Padding is found on a bounded copy (exact up to ANALYSIS_EDGE px); scanning a huge upload costs more than it gains.
-  const { data, info } = await sharp(source.content).rotate().resize({ width: ANALYSIS_EDGE, height: ANALYSIS_EDGE, fit: "inside", withoutEnlargement: true })
+  const { data, info } = await sharp(source.content).rotate().resize({ width: LOGO_ANALYSIS_EDGE, height: LOGO_ANALYSIS_EDGE, fit: "inside", withoutEnlargement: true })
     .ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  const bounds = artworkBounds({ data, width: info.width, height: info.height }, source.mime === "image/jpeg" ? COLOUR_BLANK_JPEG : COLOUR_BLANK);
-  if (!bounds) return null;
-  const scaleX = fullWidth / info.width, scaleY = fullHeight / info.height;
-  // A downscaled copy can round an edge inward by a pixel, so keep one spare there.
-  const spare = info.width < fullWidth ? 1 : 0;
-  const left = Math.max(0, Math.floor(bounds.left * scaleX) - spare);
-  const top = Math.max(0, Math.floor(bounds.top * scaleY) - spare);
-  const right = Math.min(fullWidth, Math.ceil((bounds.right + 1) * scaleX) + spare);
-  const bottom = Math.min(fullHeight, Math.ceil((bounds.bottom + 1) * scaleY) + spare);
-  const width = right - left, height = bottom - top;
-  if (width < 1 || height < 1) return null;
-  if (1 - (width * height) / (fullWidth * fullHeight) < MIN_SAVING) return null;
-  const crop = sharp(source.content).rotate().extract({ left, top, width, height });
+  const area = logoArtworkArea({ data, width: info.width, height: info.height }, fullWidth, fullHeight, source.mime === "image/jpeg");
+  if (!area) return null;
+  const { width, height } = area;
+  const crop = sharp(source.content).rotate().extract(area);
   const jpeg = source.mime === "image/jpeg";
   return { content: await (jpeg ? crop.jpeg({ quality: 92 }) : crop.png()).toBuffer(), mime: jpeg ? "image/jpeg" : "image/png", widthPx: width, heightPx: height };
 }
@@ -138,4 +92,22 @@ export function fitRunningLogo(logo: Pick<RunningLogo, "widthPx" | "heightPx" | 
   const naturalWidth = (logo.widthPx * 25.4) / 96, naturalHeight = (logo.heightPx * 25.4) / 96;
   const scale = Math.min(box.widthMm / naturalWidth, box.heightMm / naturalHeight, logo.scalable ? Infinity : 1);
   return { widthMm: naturalWidth * scale, heightMm: naturalHeight * scale };
+}
+
+/** `trim` logo layers with the cropped file in place, for exporters. The browser crops its own (lib/logo-artwork.ts). */
+async function trimmedCoverLogos(composition: CoverComposition | undefined, companyLogo: string | undefined): Promise<CoverComposition | undefined> {
+  if (!composition?.authored || !composition.elements.some((element) => element.type === "logo" && element.trim)) return composition;
+  const elements = await Promise.all(composition.elements.map(async (element) => {
+    if (element.type !== "logo" || !element.trim) return element;
+    const source = decodeLogoDataUrl(element.assetId || companyLogo);
+    if (!source) return element;
+    const { mime, content } = await prepareRunningLogo(source);
+    return { ...element, assetId: `data:${mime};base64,${content.toString("base64")}` };
+  }));
+  return { ...composition, elements };
+}
+
+/** The policy with the logos its covers want cropped already cropped. Every exporter calls this before it lays out the cover. */
+export async function withTrimmedCoverLogos(policy: Policy): Promise<Policy> {
+  return { ...policy, coverComposition: await trimmedCoverLogos(policy.coverComposition, policy.company.companyLogo) };
 }

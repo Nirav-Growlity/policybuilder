@@ -182,10 +182,13 @@ export function Combobox({ value, options, onValueChange, id, name, required, ar
   );
 }
 
-type TextareaProps = React.TextareaHTMLAttributes<HTMLTextAreaElement>;
+export type TextareaProps = React.TextareaHTMLAttributes<HTMLTextAreaElement> & {
+  /** Off for a field whose owner checks the text itself. */
+  grammarCheck?: boolean;
+};
 
 export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(function Textarea(
-  { className, rows, onBlur, onChange, ...rest },
+  { className, rows, onBlur, onChange, grammarCheck = true, ...rest },
   ref
 ) {
   const { push } = useToast();
@@ -209,7 +212,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(fun
     onBlur?.(event);
     const textarea = event.currentTarget;
     const original = textarea.value;
-    if (!manuallyEdited.current || !original.trim() || checking) return;
+    if (!grammarCheck || !manuallyEdited.current || !original.trim() || checking) return;
 
     manuallyEdited.current = false;
     const requestVersion = editVersion.current;
@@ -226,8 +229,8 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(fun
       if (!response.ok) throw new Error("Grammar request failed");
       const { text: corrected } = await response.json() as { text?: string };
 
-      // Do not overwrite a new edit made while the check was in flight.
-      if (typeof corrected !== "string" || editVersion.current !== requestVersion || !textarea.isConnected || policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== policyCraftScopeKey(requestScope)) return;
+      // Do not overwrite a new edit made while the check was in flight, or other text that took this field's place.
+      if (typeof corrected !== "string" || editVersion.current !== requestVersion || textarea.value !== original || !textarea.isConnected || policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== policyCraftScopeKey(requestScope)) return;
       if (corrected !== original) {
         const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
         setter?.call(textarea, corrected);
@@ -240,7 +243,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(fun
     } finally {
       setChecking(false);
     }
-  }, [checking, onBlur, push]);
+  }, [checking, grammarCheck, onBlur, push]);
 
   return (
     <textarea

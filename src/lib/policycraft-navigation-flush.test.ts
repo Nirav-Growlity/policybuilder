@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { flushPendingNavigation, registerNavigationFlush } from "./policycraft-navigation-flush";
+import { flushPendingNavigation, registerNavigationFlush, savePendingChanges } from "./policycraft-navigation-flush";
 
 test("resolves immediately when no builder flush is registered", async () => {
   await flushPendingNavigation();
@@ -39,4 +39,16 @@ test("a stale unregister does not remove a newer registration", async () => {
   unregisterNew();
   await flushPendingNavigation();
   assert.equal(calls, 1);
+});
+
+test("saving inside the builder does not get it ready to be left", async () => {
+  const events: string[] = [];
+  const unregister = registerNavigationFlush(async () => { events.push("leave"); }, async () => { events.push("save"); });
+  await savePendingChanges();
+  assert.deepEqual(events, ["save"]);
+  await flushPendingNavigation();
+  assert.deepEqual(events, ["save", "leave"]);
+  unregister();
+  await savePendingChanges();
+  assert.deepEqual(events, ["save", "leave"]);
 });

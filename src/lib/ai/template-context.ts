@@ -150,8 +150,7 @@ function buildCandidate(template: SeedTemplate, policyType: PolicyType, requestT
       } : undefined;
     }
     case "quantitative":
-    case "quantitative-topic":
-    case "quantitative-refine": {
+    case "quantitative-topic": {
       const selected = bestQuantitativeArea(policy.quantitative, areaName);
       return selected ? {
         score: selected.score,

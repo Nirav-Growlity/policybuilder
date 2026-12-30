@@ -2,9 +2,11 @@
 
 import * as React from "react";
 import { motion } from "motion/react";
-import { Check, Plus } from "lucide-react";
+import { Check, Loader2, Plus } from "lucide-react";
 import { clsx } from "clsx";
 import { useBuilder } from "@/lib/store";
+import { policySectionItems } from "@/lib/ai/policy-sections";
+import { usePolicyWriter } from "@/lib/ai/policy-writer";
 import { getPolicyProfile } from "@/lib/constants";
 import { getEnabledSections } from "@/lib/sections";
 import { calculatePolicyProgress } from "@/lib/policycraft-progress";
@@ -46,12 +48,14 @@ function stepDetail(policy: Policy, step: StepId, sections: PolicySection[]): st
   }
 }
 
-type StepState = "written" | "empty";
+type StepState = "written" | "empty" | "busy";
 
 /** Written once every section the step fills has content; Document structure counts as written. */
 export function usePolicyStepStates(steps: StepDef[]) {
   const policy = useBuilder((state) => state.policy);
+  const statuses = usePolicyWriter((state) => state.statuses);
   return React.useMemo(() => {
+    const writing = new Set(policySectionItems(policy).filter((item) => statuses[item.id] === "writing").map((item) => item.step));
     const progress = calculatePolicyProgress(policy);
     const sections = getEnabledSections(policy);
     const states = new Map<StepId, { state: StepState; detail: string }>();
@@ -59,10 +63,10 @@ export function usePolicyStepStates(steps: StepDef[]) {
       const kinds = STEP_SECTIONS[step.id];
       const owned = kinds ? progress.sections.filter((section) => kinds.includes(section.kind)) : [];
       const written = !kinds || (owned.length > 0 && owned.every((section) => section.filled));
-      states.set(step.id, { state: written ? "written" : "empty", detail: stepDetail(policy, step.id, sections) });
+      states.set(step.id, { state: writing.has(step.id) ? "busy" : written ? "written" : "empty", detail: stepDetail(policy, step.id, sections) });
     }
     return { states, progress };
-  }, [policy, steps]);
+  }, [policy, statuses, steps]);
 }
 
 function initials(name: string) {
@@ -138,9 +142,9 @@ export function PolicyRail({ steps }: { steps: StepDef[] }) {
             const active = item.id === step;
             return (
               <li key={item.id}>
-                <button type="button" data-rail-item={item.id} onClick={() => setStep(item.id)} aria-current={active ? "step" : undefined} aria-label={`${item.label}, ${state === "written" ? "written" : "not written yet"}`} title={item.desc} className={clsx(shell.navButton, rail.railItem)}>
+                <button type="button" data-rail-item={item.id} onClick={() => setStep(item.id)} aria-current={active ? "step" : undefined} aria-label={`${item.label}, ${state === "written" ? "written" : state === "busy" ? "being written" : "not written yet"}`} title={item.desc} className={clsx(shell.navButton, rail.railItem)}>
                   {active ? <motion.span layoutId="builder-workflow-selection" aria-hidden="true" className={shell.workflowMarker} transition={markerTransition} /> : null}
-                  <span className={rail.railMark} data-state={state}>{state === "written" ? <Check size={9} strokeWidth={3} aria-hidden="true" /> : null}</span>
+                  <span className={rail.railMark} data-state={state}>{state === "written" ? <Check size={9} strokeWidth={3} aria-hidden="true" /> : state === "busy" ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : null}</span>
                   <span className={rail.railText}>
                     <span className={rail.railTitle}>{item.label}</span>
                     {entry?.detail ? <span className={rail.railCode}>{entry.detail}</span> : null}

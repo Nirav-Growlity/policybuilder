@@ -3,32 +3,50 @@
 import * as React from "react";
 import { useBuilder } from "@/lib/store";
 import { Panel } from "@/components/ui/panel";
-import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { AIActionButton } from "@/components/ui/ai-action-button";
-import { correctGrammar, streamAI } from "@/lib/ai/client";
-import { ITEM_BREAK, keepFinishedSentences, useGenerationStreams } from "@/lib/ai/use-generation-streams";
+import { streamAI } from "@/lib/ai/client";
+import { claimPolicySection } from "@/lib/ai/policy-writer";
+import { areaItemId, encodeObjectives, newObjectives } from "@/lib/ai/policy-sections";
+import { keepFinishedSentences, useGenerationStreams } from "@/lib/ai/use-generation-streams";
 import { Composing, StreamField, StreamingItems, StreamingProse } from "@/components/ui/ai-stream";
-import { parseRequestedCount, type AIEdit } from "@/lib/ai/prompts";
-import { EDIT_DONE } from "@/lib/ai/policy-edit";
-import { Plus, X } from "lucide-react";
+import type { AIEdit } from "@/lib/ai/prompts";
+import { objectiveKind } from "@/lib/ai/topic-edit";
+import { Plus, Trash2 } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
+import { whileThisPolicyIsOpen } from "@/lib/policycraft-client-scope";
 import { AnimatePresence, motion } from "motion/react";
 import { AutosizeTextarea, StepRoot, authoring as ui, itemEnter } from "./authoring-ui";
+import { topicRows } from "./row-ids";
+import { QueuedBadge, useSectionWriting } from "./section-writing";
+import { nextFreeRow, onRowEnter, sentObjectives, streamKeys, useRowEditor, useRowFocus } from "./topic-rows";
+
+const isWritten = (objective: string) => Boolean(objective.trim());
+const objectiveTexts = (objectives: unknown) => (Array.isArray(objectives) ? objectives : []).filter((item): item is string => typeof item === "string");
+
+/** The objectives of each focus area, with the ids their rows keep while they are edited. */
+const rows = topicRows<string>({
+  read: (area) => {
+    const { focusAreas, qualitative } = useBuilder.getState().policy;
+    return focusAreas.includes(area) ? qualitative[area] ?? [] : null;
+  },
+  write: (area, objectives) => useBuilder.getState().updatePolicy((p) => ({ qualitative: { ...p.qualitative, [area]: objectives } })),
+});
 
 export function StepQualitative() {
   const { policy, updatePolicy } = useBuilder();
   const { push } = useToast();
   const streams = useGenerationStreams();
+  const writing = useSectionWriting(streams);
   // Objectives that replace a streamed preview appear without an entrance, so the hand-off is invisible.
-  const [settledFrom, setSettledFrom] = React.useState<{ area: string; from: number } | null>(null);
+  const [settled, setSettled] = React.useState<ReadonlySet<string> | null>(null);
   React.useEffect(() => {
-    if (!settledFrom) return;
-    const frame = requestAnimationFrame(() => setSettledFrom(null));
+    if (!settled) return;
+    const frame = requestAnimationFrame(() => setSettled(null));
     return () => cancelAnimationFrame(frame);
-  }, [settledFrom]);
-  const [newObj, setNewObj] = React.useState<Record<number, string>>({});
-  const [checkingNewObjective, setCheckingNewObjective] = React.useState<Record<number, boolean>>({});
+  }, [settled]);
+  const focusRow = useRowFocus();
+  const editRows = useRowEditor(streams);
 
   const areas = policy.focusAreas.filter(Boolean);
 
@@ -46,12 +64,12 @@ export function StepQualitative() {
     });
   }, [areas.join("|")]);
 
-  const generate = async (idx: number, customPrompt?: string) => {
-    const area = areas[idx];
-    if (!area) return;
-    const { reveal, signal } = streams.start(`area-${idx}`);
+  const generate = async (area: string, customPrompt?: string) => {
+    const release = claimPolicySection(areaItemId("qualitative", area));
+    const { reveal, signal } = streams.start(streamKeys.generate(area));
+    const isOpen = whileThisPolicyIsOpen();
     try {
-      const existing = policy.qualitative[area] || [];
+      const existing = (policy.qualitative[area] || []).filter(isWritten);
       const r = await streamAI({
         type: "qualitative",
         policy,
@@ -60,171 +78,203 @@ export function StepQualitative() {
         existingContent: existing,
       }, {
         signal,
-        onPartial: (partial) => reveal.set((partial.objectives ?? []).filter((item) => typeof item === "string").join(ITEM_BREAK)),
+        onPartial: (partial) => reveal.set(encodeObjectives(partial.objectives)),
       });
-      let objectives = (r.objectives ?? []).filter((item) => typeof item === "string" && item.trim());
-      // A stopped stream keeps only the objectives that were finished.
-      if (signal.aborted) objectives = objectives.filter((item, i) => i < objectives.length - 1 || /[.!?]$/.test(item.trim()));
+      if (!isOpen()) return;
       if (r.objectives || signal.aborted) {
-        const existingLower = new Set(existing.map((s) => s.toLowerCase().trim()));
-        let uniqueNew = objectives.filter(
-          (item) => !existingLower.has(item.toLowerCase().trim())
-        );
-        const reqCount = parseRequestedCount(customPrompt);
-        if (reqCount && reqCount > 0) {
-          uniqueNew = uniqueNew.slice(0, reqCount);
-        }
+        const uniqueNew = newObjectives(r.objectives, existing, { stopped: signal.aborted, customPrompt });
         if (uniqueNew.length === 0) {
           push(signal.aborted ? "Stopped before an objective was finished" : "No new unique objectives generated", "info");
           return;
         }
-        await reveal.finish(uniqueNew.join(ITEM_BREAK));
-        setSettledFrom({ area, from: existing.length });
-        updatePolicy((p) => ({
-          qualitative: { ...p.qualitative, [area]: [...(p.qualitative[area] || []), ...uniqueNew] },
-        }));
+        if (!signal.aborted) await reveal.finish(encodeObjectives(uniqueNew));
+        if (!isOpen()) return;
+        const added = rows.add(area, uniqueNew);
+        if (!added) {
+          push(`${area} was renamed or removed, so the new objectives were not added.`, "info");
+          return;
+        }
+        setSettled(new Set(added));
         push(`Added ${uniqueNew.length} objective${uniqueNew.length === 1 ? "" : "s"}`, "success");
       }
     } catch {
-      push("AI generation failed", "error");
+      if (isOpen()) push("AI generation failed", "error");
     } finally {
-      streams.end(`area-${idx}`, reveal);
+      release();
+      streams.end(streamKeys.generate(area), reveal);
     }
   };
 
-  const generateObjective = async (area: string, areaIndex: number, objectiveIndex: number, edit: AIEdit) => {
-    const current = policy.qualitative[area]?.[objectiveIndex];
-    if (!current) return;
-
-    const busyKey = `objective-${areaIndex}-${objectiveIndex}`;
+  /** AI Write on an empty row: one new objective that adds to the topic's others. */
+  const writeObjective = async (area: string, id: string, customPrompt?: string) => {
+    const busyKey = streamKeys.row(id);
+    const release = claimPolicySection(areaItemId("qualitative", area));
     const { reveal, signal } = streams.start(busyKey);
+    const isOpen = whileThisPolicyIsOpen();
     try {
+      const others = (rows.read(area) ?? []).filter((entry) => entry.id !== id && isWritten(entry.row)).map((entry) => entry.row);
       const r = await streamAI({
         type: "qualitative",
         policy,
         areaIndex: policy.focusAreas.indexOf(area),
-        existingContent: current,
-        edit,
+        single: true,
+        customPrompt,
+        existingContent: others,
       }, {
         signal,
-        onPartial: (partial) => reveal.set(typeof partial.objectives?.[0] === "string" ? partial.objectives[0] : ""),
+        onPartial: (partial) => reveal.set(objectiveTexts(partial.objectives)[0] ?? ""),
       });
-      const generated = r.objectives?.[0]?.trim();
-      const replacement = signal.aborted && generated ? keepFinishedSentences(generated) : generated;
-      if (!replacement || (signal.aborted && !/[.!?]$/.test(replacement))) {
-        push(signal.aborted ? "AI edit stopped. The objective was left unchanged." : "No objective was generated", "info");
+      const isWaiting = () => isOpen() && rows.read(area)?.some((entry) => entry.id === id && !isWritten(entry.row));
+      // The row was deleted, which also stops the writing, or another policy is open.
+      if (!isWaiting()) return;
+      const generated = objectiveTexts(r.objectives).find(isWritten)?.trim();
+      const objective = signal.aborted && generated ? keepFinishedSentences(generated) : generated;
+      if (!objective || (signal.aborted && !/[.!?]$/.test(objective))) {
+        push(signal.aborted ? "Stopped before the objective was finished" : "No objective was generated", "info");
         return;
       }
-      await reveal.finish(replacement);
-      update(area, objectiveIndex, replacement);
-      push(`Objective ${EDIT_DONE[edit.action]}.`, "success");
+      if (others.some((item) => item.trim().toLowerCase() === objective.toLowerCase())) {
+        push("The AI repeated an objective this topic already has. Please try again.", "info");
+        return;
+      }
+      const stoppedEarly = signal.aborted;
+      if (!stoppedEarly) await reveal.finish(objective);
+      if (!isWaiting()) return;
+      if (signal.aborted && !stoppedEarly) { push("Stopped before the objective was finished", "info"); return; }
+      update(area, id, objective);
+      push("Objective written", "success");
     } catch {
-      push("AI generation failed", "error");
+      if (isOpen()) push("AI generation failed", "error");
     } finally {
+      release();
       streams.end(busyKey, reveal);
     }
   };
 
-  const add = async (area: string, idx: number) => {
-    const v = (newObj[idx] || "").trim();
-    if (!v) return;
-    setCheckingNewObjective((state) => ({ ...state, [idx]: true }));
-    try {
-      const corrected = await correctGrammar(v);
-      updatePolicy((p) => ({
-        qualitative: { ...p.qualitative, [area]: [...(p.qualitative[area] || []), corrected] },
-      }));
-      setNewObj((state) => ({ ...state, [idx]: "" }));
-      if (corrected !== v) push("Spelling and grammar corrected", "success");
-    } catch {
-      updatePolicy((p) => ({
-        qualitative: { ...p.qualitative, [area]: [...(p.qualitative[area] || []), v] },
-      }));
-      setNewObj((state) => ({ ...state, [idx]: "" }));
-      push("Added without a spelling and grammar check", "info");
-    } finally {
-      setCheckingNewObjective((state) => ({ ...state, [idx]: false }));
-    }
+  /** An AI edit of one row, or of every written row in the topic. */
+  const edit = (area: string, panel: string, action: AIEdit, only?: string) => editRows<string>({
+    rows,
+    kind: objectiveKind,
+    noun: "objective",
+    topic: area,
+    only,
+    edit: action,
+    panel,
+    request: (sent) => ({ type: "qualitative", policy, areaIndex: policy.focusAreas.indexOf(area), existingContent: sentObjectives(sent), edit: action }),
+  });
+
+  const addRow = (area: string) => {
+    const added = rows.add(area, [""]);
+    if (added) focusRow(added[0]);
   };
 
-  const remove = (area: string, oi: number) => {
-    updatePolicy((p) => ({
-      qualitative: { ...p.qualitative, [area]: (p.qualitative[area] || []).filter((_, i) => i !== oi) },
-    }));
+  const remove = (area: string, id: string) => {
+    streams.stop(streamKeys.row(id));
+    rows.remove(area, id);
   };
 
-  const update = (area: string, oi: number, v: string) => {
-    updatePolicy((p) => ({
-      qualitative: {
-        ...p.qualitative,
-        [area]: (p.qualitative[area] || []).map((x, i) => (i === oi ? v : x)),
-      },
-    }));
-  };
+  const update = (area: string, id: string, value: string) => rows.update(area, id, () => value);
 
   return (
     <StepRoot>
       {areas.map((area, i) => {
-        const objs = policy.qualitative[area] || [];
-        const areaStream = streams.reveal(`area-${i}`);
+        const objs = rows.entries(area, policy.qualitative[area] || []);
+        const panel = `objectives-${i + 1}`;
+        const item = areaItemId("qualitative", area);
+        const areaStream = writing.reveal(item, streamKeys.generate(area));
+        // The builder's writer saves its objectives before all of them are shown, so until then only empty rows are listed here.
+        const filling = writing.filling(item);
+        const listed = filling ? objs.filter((entry) => !isWritten(entry.row)) : objs;
         const isBusy = Boolean(areaStream);
+        const editStream = streams.reveal(streamKeys.edit(area));
+        const editing = Boolean(editStream);
+        const isRowBusy = (id: string) => streams.busy(streamKeys.row(id));
+        const written = objs.filter((entry) => isWritten(entry.row)).length;
         return (
           <Panel
             key={area}
+            id={panel}
             title={area}
-            description={`${objs.length} objective${objs.length === 1 ? "" : "s"}`}
+            description={filling ? "Writing objectives" : `${written} objective${written === 1 ? "" : "s"}`}
             icon={<span className={ui.areaNumber} aria-label={`Focus area ${i + 1}`}>{i + 1}</span>}
             actions={
-              <AIActionButton
-                label="AI Generate"
-                loading={isBusy}
-                onGenerate={(prompt) => generate(i, prompt)}
-                onStop={() => streams.stop(`area-${i}`)}
-              />
+              <>
+                {writing.queued(item) ? <QueuedBadge /> : null}
+                <Button variant="secondary" size="sm" icon={<Plus size={14} />} disabled={editing} onClick={() => addRow(area)}>Add row</Button>
+                {written > 0 && !filling ? (
+                  <AIActionButton
+                    label="AI edit"
+                    collection="objectives"
+                    context={`all objectives in ${area}`}
+                    loading={editing}
+                    disabled={isBusy || objs.some((entry) => isRowBusy(entry.id))}
+                    hasContent
+                    onGenerate={() => undefined}
+                    onEdit={(action, instruction) => edit(area, panel, { action, instruction })}
+                    onStop={() => streams.stop(streamKeys.edit(area))}
+                  />
+                ) : null}
+                <AIActionButton
+                  label="AI Generate"
+                  context={area}
+                  loading={isBusy}
+                  disabled={editing}
+                  onGenerate={(prompt) => generate(area, prompt)}
+                  onStop={() => writing.stop(item, streamKeys.generate(area))}
+                />
+              </>
             }
           >
             {objs.length > 0 || areaStream ? (
               <ol className={ui.objectives}>
                 <AnimatePresence initial={false}>
-                  {objs.map((obj, oi) => {
-                    const refineStream = streams.reveal(`objective-${i}-${oi}`);
-                    const settled = settledFrom?.area === area && oi >= settledFrom.from;
+                  {listed.map(({ id, row: obj }, oi) => {
+                    const refineStream = streams.reveal(streamKeys.row(id));
+                    const filled = isWritten(obj);
                     return (
-                    <motion.li key={oi} className={ui.objective} {...itemEnter} initial={settled ? false : itemEnter.initial}>
-                      {refineStream ? (
+                    <motion.li key={id} data-row={id} className={ui.objective} {...itemEnter} initial={settled?.has(id) || writing.landed(item) ? false : itemEnter.initial}>
+                      {refineStream || (editStream && filled) ? (
                         <StreamingProse
-                          reveal={refineStream}
+                          reveal={refineStream ?? editStream!}
+                          item={filled ? id : undefined}
                           label={`${area} objective ${oi + 1}`}
                           className={`${ui.objectiveText} ${ui.streamCell}`}
-                          fallback={<span className={ui.dimmed}>{obj}</span>}
+                          fallback={filled ? <span className={ui.dimmed}>{obj}</span> : <Composing lines={1} compact note="Writing one objective" />}
                         />
                       ) : (
                       <AutosizeTextarea
                         value={obj}
-                        onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => update(area, oi, e.target.value)}
+                        onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => update(area, id, e.target.value)}
+                        onKeyDown={(event) => onRowEnter(event, () => { const next = nextFreeRow(objs, id, isRowBusy); if (next) focusRow(next); else addRow(area); })}
+                        readOnly={editing}
+                        data-row-field={id}
+                        placeholder="e.g. We train every operator before they handle hazardous materials"
                         aria-label={`${area} objective ${oi + 1}`}
                         className={`${ui.inline} ${ui.objectiveText}`}
                       />
                       )}
                       <div className={ui.rowActions}>
                         <AIActionButton
-                          label="AI edit"
+                          label="AI Write"
                           variant="ghost"
+                          context={`${area} objective ${oi + 1}`}
                           loading={Boolean(refineStream)}
-                          onGenerate={(prompt) => generateObjective(area, i, oi, { action: "rewrite", instruction: prompt })}
-                          onStop={() => streams.stop(`objective-${i}-${oi}`)}
-                          hasContent={Boolean(obj.trim())}
+                          disabled={editing || filling}
+                          onGenerate={(prompt) => writeObjective(area, id, prompt)}
+                          onStop={() => streams.stop(streamKeys.row(id))}
+                          hasContent={filled}
                           subject="objective"
-                          onEdit={(action, instruction) => generateObjective(area, i, oi, { action, instruction })}
+                          onEdit={(action, instruction) => edit(area, panel, { action, instruction }, id)}
                         />
                         <button
                           type="button"
-                          onClick={() => remove(area, oi)}
+                          onClick={() => remove(area, id)}
                           className={ui.iconButton}
                           data-tone="danger"
-                          aria-label="Remove objective"
+                          disabled={editing}
+                          aria-label={`Remove row ${oi + 1}`}
                         >
-                          <X size={15} />
+                          <Trash2 size={15} />
                         </button>
                       </div>
                     </motion.li>
@@ -240,7 +290,7 @@ export function StepQualitative() {
                         <StreamField text={text ?? ""} writing={writing} className={`${ui.objectiveText} ${ui.streamCell}`} />
                         <div className={`${ui.rowActions} ${ui.streamSpacer}`} aria-hidden="true" inert>
                           <AIActionButton label="AI edit" variant="ghost" onGenerate={() => undefined} />
-                          <span className={ui.iconButton}><X size={15} /></span>
+                          <span className={ui.iconButton}><Trash2 size={15} /></span>
                         </div>
                       </li>
                     )}
@@ -248,31 +298,8 @@ export function StepQualitative() {
                 ) : null}
               </ol>
             ) : (
-              <div className={`${ui.empty} mb-3`}>
-                No objectives yet. Add one below or use AI Generate.
-              </div>
+              <div className={ui.empty}>No objectives yet. Add a row or use AI Generate.</div>
             )}
-            <div className={ui.composer}>
-              <span className={ui.composerIcon} aria-hidden="true"><Plus size={16} /></span>
-              <Input
-                value={newObj[i] || ""}
-                data-grammar-checking={checkingNewObjective[i] ? "true" : undefined}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setNewObj((s) => ({ ...s, [i]: e.target.value }))}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void add(area, i);
-                  }
-                }}
-                placeholder="Add a qualitative objective..."
-                aria-label={`Add an objective to ${area}`}
-                className={ui.composerInput}
-                disabled={checkingNewObjective[i]}
-              />
-              <Button variant="primary" size="sm" loading={checkingNewObjective[i]} onClick={() => { void add(area, i); }} disabled={checkingNewObjective[i]} className={ui.composerAdd}>
-                Add objective
-              </Button>
-            </div>
           </Panel>
         );
       })}

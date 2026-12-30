@@ -1,4 +1,4 @@
-import type { ImportedPolicyContext, Policy } from "../types";
+import type { ImportedPolicyContext, Policy, QuantitativeTarget } from "../types";
 
 export type AIRequestType =
   | "preface"
@@ -7,7 +7,6 @@ export type AIRequestType =
   | "qualitative"
   | "quantitative"
   | "quantitative-topic"
-  | "quantitative-refine"
   | "sdg"
   | "responsibilities"
   | "monitoring"
@@ -37,8 +36,12 @@ export interface AIContext {
   areaName?: string;
   customPrompt?: string;
   existingContent?: unknown;
-  /** Edit the text in existingContent instead of writing new content. */
+  /** Edit the text in existingContent instead of writing new content. For "qualitative" and "quantitative" that is a list of rows with ids. */
   edit?: AIEdit;
+  /** Fill one empty row: "qualitative" and "quantitative" requests return exactly one item, unlike those in existingContent. */
+  single?: boolean;
+  /** With `single`, the years and basis the user already chose in the empty row. */
+  rowSettings?: Pick<QuantitativeTarget, "baseline" | "deadline" | "reportingFrequency">;
   /** For "custom-block" requests: the block's format. */
   blockFormat?: AIBlockFormat;
 }
@@ -47,6 +50,9 @@ export interface AIResponse {
   text?: string;
   objectives?: string[];
   targets?: { target: string; baseline: string; deadline: string; reportingFrequency?: "Annually" | "Target period"; subtopics?: string[] }[];
+  /** Edited rows, each naming the ids it came from, and the ids of rows the edit removed. Checked by matchReply. */
+  rows?: unknown;
+  removed?: unknown;
   sdgs?: number[];
   responsibilities?: { role: string; duty: string }[];
   source: "mock" | "claude";

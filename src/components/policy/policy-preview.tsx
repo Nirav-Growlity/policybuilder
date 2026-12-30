@@ -4,15 +4,15 @@ import { fontFaceCssFor } from "@/lib/document-fonts";
 import {
   buildDocumentRenderModel,
   getRunningHeaderBrand,
+  standardCoverInsetMm,
   type AuthorApprovalRenderData,
   type DocumentRenderModel,
   type DocumentRenderSection,
 } from "@/lib/document-render-model";
 import type { Policy, RichTextBlock } from "@/lib/types";
-import { COVER_BACKGROUND_OVERSCAN, getCoverBindingValue, getCoverTextPresentation } from "@/lib/cover-composition";
-import { coverAssetIdFromReference } from "@/lib/cover-composition";
-import { policyCraftScopedUrl } from "@/lib/policycraft-scope-utils";
-import { resolveCoverTextLayout } from "@/lib/cover-renderer";
+import { STANDARD_COVER_DETAILS } from "@/lib/cover-composition";
+import { coverFontFamilies as coverTextFamilies } from "@/lib/cover-renderer";
+import { CoverLayers, TrimmedLogo, coverAssetSource } from "./cover-layers";
 import { formatQuantitativeTargetSentence, groupQuantitativeTargets, type QuantitativeTargetGroup } from "@/lib/quantitative";
 import { typesetProse } from "@/lib/hyphenation";
 import { listMarkerText } from "@/lib/list-formatting";
@@ -52,11 +52,12 @@ export function PolicyPreview({ policy, customCoverPng, coverLogo, authorApprova
       data-professional-variant={theme.layout.professionalVariant || ""}
       data-theme-density={theme.density}
       data-content-alignment={theme.textAlignment}
+      data-table-border={theme.tableBorder ? "custom" : undefined}
       data-composition-fingerprint={theme.compositionFingerprint}
       data-preview-entrance="true"
       className="policy-preview-document mx-auto max-w-4xl overflow-hidden bg-[var(--doc-paper)] text-[var(--doc-ink)] shadow-[0_18px_50px_rgba(42,50,42,.14)]"
     >
-      <style>{`${fontFaceCssFor(coverFontFamilies(model))}${previewStyles}${previewEntranceStyles}`}</style>
+      <style>{`${fontFaceCssFor(coverFontFamilies(model, policy))}${previewStyles}${previewEntranceStyles}`}</style>
       <PolicyCover model={model} policy={policy} customCoverPng={customCoverPng} coverLogo={coverLogo} assetScope={assetScope} />
       {policy.showTableOfContents && <PolicyToc model={model} />}
       <RunningHeader model={model} policy={policy} assetScope={assetScope} />
@@ -89,9 +90,10 @@ export function PolicyCoverStyles() {
 export function PolicyCoverPreview({ policy, customCoverPng, showElements = true, assetScope, thumbnail = false }: { policy: Policy; customCoverPng?: string; showElements?: boolean; assetScope?: PolicyCraftWorkspaceScope | null; thumbnail?: boolean }) {
   const model = buildDocumentRenderModel(policy);
   const { theme, typography } = model;
+  const inset = standardCoverInsetMm(theme, Boolean(policy.company.companyLogo));
   return (
     <article
-      style={previewDocumentStyle(theme, typography)}
+      style={{ ...previewDocumentStyle(theme, typography), "--cover-inset-top": `${inset.top}mm`, "--cover-inset-side": `${inset.side}mm` } as CSSProperties}
       data-collection={theme.collection}
       data-document-theme={theme.id}
       data-document-template={theme.id}
@@ -101,7 +103,7 @@ export function PolicyCoverPreview({ policy, customCoverPng, showElements = true
       data-preview-entrance="true"
       className="policy-preview-document cover-preview-only overflow-hidden bg-[var(--doc-paper)] text-[var(--doc-ink)]"
     >
-      <style>{thumbnail ? fontFaceCssFor(coverFontFamilies(model)) : `${fontFaceCssFor(coverFontFamilies(model))}${previewStyles}${previewEntranceStyles}`}</style>
+      <style>{thumbnail ? fontFaceCssFor(coverFontFamilies(model, policy)) : `${fontFaceCssFor(coverFontFamilies(model, policy))}${previewStyles}${previewEntranceStyles}`}</style>
       <PolicyCover model={model} policy={policy} customCoverPng={customCoverPng} showElements={showElements} assetScope={assetScope} thumbnail={thumbnail} />
     </article>
   );
@@ -121,13 +123,11 @@ function previewDocumentStyle(theme: ReturnType<typeof buildDocumentRenderModel>
   } as CSSProperties;
 }
 
-function coverFontFamilies(model: DocumentRenderModel): string[] {
+function coverFontFamilies(model: DocumentRenderModel, policy: Policy): string[] {
   return [
     model.typography.fontFamily,
     model.typography.headingFontFamily || "",
-    ...(model.cover.composition?.elements
-      .filter((element) => element.type === "text")
-      .map((element) => getCoverTextPresentation(element, model.cover.composition!.sourceTemplateId).fontFamily) || []),
+    ...(model.cover.composition ? coverTextFamilies(policy, model.cover.composition) : []),
   ];
 }
 
@@ -148,63 +148,22 @@ export function PolicyCover({ model, policy, customCoverPng, coverLogo, showElem
     {feature}
     <div className="policy-cover-simplified-brand">
       {brand.kind === "logo"
-        ? <img src={coverLogo ?? coverAssetSource(brand.source, assetScope, thumbnail)} alt="Company logo" className="policy-cover-logo object-contain" />
+        ? coverLogo
+          ? <img src={coverLogo} alt="Company logo" className="policy-cover-logo object-contain" />
+          : <TrimmedLogo source={coverAssetSource(brand.source, assetScope, thumbnail)} alt="Company logo" className="policy-cover-logo object-contain" />
         : <p className="policy-cover-company">{brand.text}</p>}
     </div>
     <h1>{model.cover.policyLabel}</h1>
+    {model.cover.details.length ? <div className="policy-cover-details">{model.cover.details.map(({ id, text }) => <p key={id}>{text}</p>)}</div> : null}
   </header>;
 }
 
 function CustomCover({ model, policy, showElements = true, assetScope, thumbnail = false }: { model: DocumentRenderModel; policy: Policy; showElements?: boolean; assetScope?: PolicyCraftWorkspaceScope | null; thumbnail?: boolean }) {
   const composition = model.cover.composition!;
-  return <section className="policy-cover policy-custom-cover" style={{ backgroundColor: composition.background.color }} data-cover-mode="custom">
-    <CoverCompositionElements composition={composition} policy={policy} showElements={showElements} assetScope={assetScope} thumbnail={thumbnail} />
+  return <section className="policy-cover policy-custom-cover" style={{ backgroundColor: composition.background.color, isolation: "isolate" }} data-cover-mode="custom">
+    <CoverLayers composition={composition} policy={policy} showText={showElements} assetScope={assetScope} thumbnail={thumbnail} />
   </section>;
 }
-
-function coverAssetSource(reference: string | undefined, scope?: PolicyCraftWorkspaceScope | null, thumbnail = false): string | undefined {
-  if (!reference) return undefined;
-  const assetId = coverAssetIdFromReference(reference);
-  if (!assetId || assetId.startsWith("data:")) return assetId;
-  if (/^(?:https?:)?\/\//i.test(reference)) return reference;
-  if (reference.startsWith("/") && !reference.startsWith("/api/policycraft/cover-assets/")) return thumbnail ? thumbnailUrl(reference) : reference;
-  const path = `/api/policycraft/cover-assets/${encodeURIComponent(assetId)}`;
-  const source = !scope ? (reference.startsWith("/") ? reference : path) : policyCraftScopedUrl(path, scope.organizationId);
-  return thumbnail ? thumbnailUrl(source) : source;
-}
-
-function thumbnailUrl(source: string): string {
-  if (!source.startsWith("/api/policycraft/")) return source;
-  const url = new URL(source, "https://policycraft.invalid");
-  url.searchParams.set("thumb", "1");
-  return `${url.pathname}${url.search}`;
-}
-
-/* eslint-disable @next/next/no-img-element */
-function CoverCompositionElements({ composition, policy, showElements, assetScope, thumbnail = false }: { composition: NonNullable<DocumentRenderModel["cover"]["composition"]>; policy: Policy; showElements: boolean; assetScope?: PolicyCraftWorkspaceScope | null; thumbnail?: boolean }) {
-  const background = composition.background.assetId;
-  return <>
-    {background ? <img src={coverAssetSource(background, assetScope, thumbnail)} alt="" className="policy-custom-cover-background" style={{ objectPosition: `${composition.background.focalPoint.x}% ${composition.background.focalPoint.y}%`, objectFit: composition.background.fit, transform: `scale(${COVER_BACKGROUND_OVERSCAN})`, transformOrigin: "center" }} /> : null}
-    {composition.elements.filter((element) => element.visible && (showElements || element.type !== "text")).sort((a, b) => a.zIndex - b.zIndex).map((element) => {
-      const style: CSSProperties = { left: `${(element.x / 210) * 100}%`, top: `${(element.y / 297) * 100}%`, width: `${(element.width / 210) * 100}%`, height: `${(element.height / 297) * 100}%`, opacity: element.opacity, zIndex: element.zIndex, transform: `rotate(${element.rotation}deg)` };
-      if (element.type === "text") {
-        const text = element.content.kind === "binding" ? getCoverBindingValue(policy, element.content.binding) : element.content.text;
-        const layout = resolveCoverTextLayout(text, element, composition.sourceTemplateId);
-        const presentation = layout.presentation;
-        const responsivePointSize = (pointSize: number) => `${pointSize * (25.4 / 72) / 210 * 100}cqw`;
-        return <div key={element.id} className="policy-custom-cover-text" style={{ ...style, color: presentation.color, fontFamily: presentation.fontFamily, fontSize: responsivePointSize(presentation.fontSize), fontWeight: presentation.bold ? 700 : 400, fontStyle: element.italic ? "italic" : "normal", textDecoration: element.underline ? "underline" : "none", textAlign: element.align, lineHeight: element.lineHeight, letterSpacing: responsivePointSize(presentation.letterSpacing), textShadow: presentation.textShadow, whiteSpace: "pre-line", overflowWrap: "anywhere" }}>{layout.lines.join("\n")}</div>;
-      }
-      const rawSource = element.type === "logo" ? element.assetId || policy.company.companyLogo : element.assetId;
-      const source = coverAssetSource(rawSource, assetScope, thumbnail);
-      const imageStyle = composition.sourceTemplateId === "ai-generated" && element.id === "ai-cover-metadata-rule"
-        ? { ...style, filter: "drop-shadow(0 1px 3px rgba(0,0,0,.8)) brightness(1.7)" }
-        : style;
-      return <div key={element.id} className="policy-custom-cover-image" style={imageStyle}>{source ? <img src={source} alt={element.altText} style={{ objectFit: element.fit, objectPosition: `${element.focalPoint.x}% ${element.focalPoint.y}%` }} /> : null}</div>;
-    })}
-  </>;
-}
-/* eslint-enable @next/next/no-img-element */
-
 
 function FeatureImage({ image, className }: { image: NonNullable<DocumentRenderModel["featureImage"]>; className: string }) {
   return (
@@ -412,7 +371,11 @@ const previewStyles = `
   .policy-cover-simplified-brand { position:relative; z-index:2; display:flex; align-items:flex-start; min-height:34px; max-height:72px; }
   .policy-cover-simplified-brand .policy-cover-logo { max-width:38%; max-height:64px; }
   .policy-cover-simplified-brand .policy-cover-company { margin:0; color:var(--doc-primary); font-size:14px; font-weight:700; }
-  .policy-cover-simplified h1 { position:relative; z-index:2; max-width:76%; margin:42px 0 0; color:var(--doc-primary); }
+  .policy-cover-simplified h1 { position:relative; z-index:2; max-width:76%; margin:42px 0 0; color:var(--doc-primary); font-weight:700; letter-spacing:0; }
+  /* A cover on its own has no page margins around it, so it adds the ones the PDF has. */
+  .cover-preview-only > .policy-cover-simplified { padding:var(--cover-inset-top) var(--cover-inset-side) var(--cover-inset-side); }
+  .policy-cover-simplified .policy-cover-details { position:relative; z-index:2; margin-top:${STANDARD_COVER_DETAILS.marginTopPx}px; }
+  .policy-cover-simplified .policy-cover-details p { margin:0; color:var(--doc-muted); font-size:${STANDARD_COVER_DETAILS.fontSizePx}px; line-height:${STANDARD_COVER_DETAILS.lineHeight}; }
   .policy-cover > :not(.policy-cover-feature) { z-index: 1; }
   .policy-cover-feature { position: absolute; inset: 0; z-index: 0; margin: 0; pointer-events: none; }
   .policy-cover-feature img { width: 100%; height: 100%; object-fit: cover; opacity: .22; filter: saturate(.72); }
@@ -422,10 +385,6 @@ const previewStyles = `
   .policy-section-feature { margin: 0; height: 250px; overflow: hidden; border-block: 1px solid var(--doc-line); }
   .policy-section-feature img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .policy-custom-cover { min-height: 842px; height: 842px; page-break-after: always; background: var(--doc-paper); container-type: inline-size; }
-  .policy-custom-cover-background { position: absolute; inset: 0; width: 100%; height: 100%; }
-  .policy-custom-cover-text, .policy-custom-cover-image { position: absolute; overflow: hidden; }
-  .policy-custom-cover-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-  .policy-custom-cover-image img { display: block; width: 100%; height: 100%; }
   .policy-custom-cover-rendered { display:block; width:100%; height:100%; object-fit:cover; }
   .policy-cover-logo { width: auto; max-width: var(--doc-running-logo-width); max-height: var(--doc-logo-height); object-fit: contain; transition: max-height 180ms ease; }
   .policy-cover-kicker { display: none !important; color: var(--doc-primary); font-size: 10px; font-weight: 800; letter-spacing: .22em; text-transform: uppercase; }
@@ -732,6 +691,11 @@ const previewStyles = `
   [data-data-layout="quiet-rules"] .policy-table { border-inline: 0; }
   [data-data-layout="quiet-rules"] .policy-table th { border-top: 1px solid var(--doc-accent); border-bottom: 1px solid var(--doc-accent); background: transparent; color: var(--doc-primary); }
   [data-data-layout="quiet-rules"] .policy-table th, [data-data-layout="quiet-rules"] .policy-table td { border-right: 0; }
+
+  /* A chosen table border colour replaces every template's own table rules. */
+  .policy-preview-document[data-table-border] .policy-table,
+  .policy-preview-document[data-table-border] .policy-table th,
+  .policy-preview-document[data-table-border] .policy-table td { border-color: var(--doc-table-line); }
 
   .policy-focus-list { display: grid; gap: 8px; }
   .policy-focus-item { display: grid; grid-template-columns: 48px 1fr; align-items: center; border: 1px solid var(--doc-line); }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PDFDict, PDFDocument, PDFName } from "pdf-lib";
+import { inflateSync } from "node:zlib";
+import { PDFDict, PDFDocument, PDFName, type PDFRawStream } from "pdf-lib";
 import sharp from "sharp";
 import { makeSamplePolicy } from "../store";
 import { generatePdf, type PolicyPdfEngine } from "./generate";
@@ -75,6 +76,32 @@ for (const engine of ENGINES) {
     assert.ok(Math.abs(pages[0].getHeight() - 841.89) < 1);
   });
 }
+
+test("chromium captures a cover at three times screen size, without a pale line at the paper edge", async () => {
+  const cover = async (photo: boolean) => {
+    const policy = makeSamplePolicy();
+    const box = { rotation: 0, opacity: 1, visible: true, locked: false };
+    const noise = photo && await sharp({ create: { width: 900, height: 900, channels: 3, background: "#808080", noise: { type: "gaussian", mean: 128, sigma: 40 } } }).png().toBuffer();
+    policy.coverComposition = {
+      schemaVersion: 1, authored: true, sourceTemplateId: "custom",
+      background: { color: "#FFFFFF", fit: "cover", focalPoint: { x: 50, y: 50 } },
+      elements: [
+        // Ends exactly on the paper edge.
+        { ...box, id: "page", type: "shape", shape: "rectangle", x: 0, y: 0, width: 210, height: 297, zIndex: 1, fill: "#204060", stroke: null, strokeWidth: 0, cornerRadius: 0 },
+        ...(noise ? [{ ...box, id: "photo", type: "image" as const, assetId: `data:image/png;base64,${noise.toString("base64")}`, x: 10, y: 10, width: 180, height: 180, zIndex: 2, fit: "cover" as const, altText: "" }] : []),
+      ],
+    } as unknown as typeof policy.coverComposition;
+    const pdf = await PDFDocument.load(await generatePdf(policy, undefined, "test", "chromium"));
+    const images = pdf.getPages()[0].node.normalizedEntries().Resources.lookup(PDFName.of("XObject"), PDFDict);
+    return images.keys().map((key) => images.lookup(key) as PDFRawStream).find(({ dict }) => dict.get(PDFName.of("Width"))?.toString() === "2381");
+  };
+  const flat = await cover(false);
+  assert.equal(flat?.dict.get(PDFName.of("Height"))?.toString(), "3367");
+  const pixels = inflateSync(flat!.contents);
+  assert.deepEqual([...pixels.subarray(-3)], [0x20, 0x40, 0x60], "the last pixel is still the shape");
+  const photo = await cover(true);
+  assert.equal(photo?.dict.get(PDFName.of("Filter"))?.toString(), "/DCTDecode", "a photo cover would be several megabytes as PNG");
+});
 
 test("custom cover overlay is attached to the complete first page", async () => {
   const document = await PDFDocument.create();

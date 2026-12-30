@@ -52,6 +52,7 @@ import {
 } from "docx";
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFRef, PDFString } from "pdf-lib";
 import type { ManualAsset } from "../typst/compile";
+import { escapeXml, printableData } from "../plain-text";
 import { COVER_BAND } from "../sop/cover-band";
 import type { RenderBlock, RenderCell, RenderChapter, RenderSection, RenderSop, RenderStep, SopRenderModel } from "../sop/render-types";
 import { embedDocumentFontStyles, embeddedDocumentFonts } from "./document-fonts";
@@ -283,10 +284,6 @@ function buildRuns(ctx: Ctx, runs: RunSpec[]): ParagraphChild[] {
     if (spec.raise) return [importRun(`<w:r>${runPropertiesXml(ctx, spec)}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`)];
     return [new TextRun({ ...runOptions(ctx, spec), text })];
   });
-}
-
-function escapeXml(text: string) {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /** Width of a run sequence on one line (tabs and fields count as nothing). */
@@ -1988,7 +1985,9 @@ export type SopDocxOptions = {
   pages?: Pages;
 };
 
-export async function generateSopDocx(model: SopRenderModel, assets: ManualAsset[], options: SopDocxOptions = {}): Promise<Buffer> {
+export async function generateSopDocx(input: SopRenderModel, assets: ManualAsset[], options: SopDocxOptions = {}): Promise<Buffer> {
+  // The docx package writes control characters as they are, and Word then refuses the file.
+  const model = printableData(input);
   const d = model.design;
   const pageW = model.page.widthMm * MM;
   const pageH = model.page.heightMm * MM;

@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import type { NodeCompiler } from "@myriaddreamin/typst-ts-node-compiler";
+import { printableData } from "../plain-text";
 import type { SopRenderModel } from "../sop/render-types";
 
 /** A file the template reads (logo, cover image), mapped into the virtual workspace. */
@@ -21,7 +22,7 @@ export class TypstCompileError extends Error {
  */
 export function compileTypstDocument(compiler: NodeCompiler, template: string, model: unknown, assets: ManualAsset[], workspace: string) {
   compiler.resetShadow();
-  compiler.mapShadow(join(workspace, "model.json"), Buffer.from(JSON.stringify(model)));
+  compiler.mapShadow(join(workspace, "model.json"), Buffer.from(JSON.stringify(printableData(model))));
   for (const asset of assets) compiler.mapShadow(join(workspace, asset.path), asset.content);
   const result = compiler.compile({ mainFileContent: template });
   const error = result.takeError();

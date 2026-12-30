@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAICoverName, coverCompositionsEqual, filterAICoverLibrary, persistCoverArtwork, saveAICoverToLibrary } from "./ai-cover-library";
+import { createAICoverName, filterAICoverLibrary, persistCoverArtwork, saveAICoverToLibrary } from "./ai-cover-library";
+import { coverCompositionsEqual, isUntouchedAICover, libraryItemOf } from "./kept-ai-covers";
 import { usePolicyCraftScope } from "./policycraft-client-scope";
 import type { CoverComposition, CoverLibraryItem } from "./types";
 
@@ -19,6 +20,18 @@ test("AI cover composition equality distinguishes old library items", () => {
   assert.equal(coverCompositionsEqual(composition(), composition()), true);
   assert.equal(coverCompositionsEqual(composition(), composition("asset-2")), false);
   assert.equal(coverCompositionsEqual(composition(), undefined), false);
+});
+
+test("the mark of an untouched AI cover does not make it another cover", () => {
+  const marked: CoverComposition = {
+    ...composition(), authored: true, generated: true,
+    brand: { box: { x: 20, y: 20, width: 110, height: 22 }, align: "left", name: { color: "#FFFFFF" }, hidesLight: false, hidesDark: true },
+  };
+  const edited: CoverComposition = { ...composition(), authored: true };
+  assert.equal(coverCompositionsEqual(marked, edited), true);
+  assert.equal(isUntouchedAICover(marked), true);
+  assert.equal(isUntouchedAICover(composition()), true, "covers from before the editor have no mark");
+  assert.equal(isUntouchedAICover(edited), false);
 });
 
 test("AI cover library only returns templates for the active policy type", () => {
@@ -43,6 +56,21 @@ test("AI cover library removes duplicate compositions", () => {
     filterAICoverLibrary([item("first", "AI cover", composition()), item("duplicate", "Recovered AI cover", composition()), item("other", "Other", composition("asset-2"))], "environmental").map((entry) => entry.id),
     ["first", "other"],
   );
+});
+
+test("an edited cover still belongs to the card it was made from", () => {
+  const item = (id: string, composition: CoverComposition): CoverLibraryItem => ({
+    id, name: id, policyType: "ethics", source: "ai", composition, previewAssetId: null, lockVersion: 1, createdByUserId: 1,
+    createdAt: "2026-09-18T10:30:00.000Z", updatedAt: "2026-09-18T10:30:00.000Z",
+  });
+  const edited = (assetId?: string): CoverComposition => ({ ...composition(), authored: true, background: { ...composition().background, assetId, color: "#123456" } });
+  const items = [item("other", composition("asset-2")), item("made-from", composition()), item("same-look", edited("asset-1"))];
+  assert.equal(libraryItemOf(items, composition("asset-2"))?.id, "other");
+  assert.equal(libraryItemOf(items, edited("asset-1"))?.id, "same-look", "the same look goes before the same picture");
+  assert.equal(libraryItemOf(items.slice(0, 2), edited("asset-1"))?.id, "made-from");
+  assert.equal(libraryItemOf(items, edited("asset-3")), undefined);
+  assert.equal(libraryItemOf([item("no-picture", edited())], { ...edited(), elements: [], background: { ...edited().background, color: "#654321" } }), undefined);
+  assert.equal(libraryItemOf(items, undefined), undefined);
 });
 
 test("saving an AI cover reuses an existing identical composition", async () => {

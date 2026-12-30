@@ -26,7 +26,7 @@ export function PolicySelector({ onSelect, onBack }: { onSelect: (type: PolicyTy
           </span>
           <span className="font-display text-[18px] font-semibold tracking-tight">PolicyCraft</span>
         </Link>
-        <span className="hidden sm:block text-[13px] font-medium text-[var(--color-muted)]">Step 2 of 2: Select Policy</span>
+        <span className="hidden sm:block text-[13px] font-medium text-[var(--color-muted)]">Step 2 of 3: Select Policy</span>
       </header>
       <section className="px-5 lg:px-8 pt-8 pb-12 lg:pt-12">
         <div className="max-w-6xl w-full mx-auto">
@@ -40,7 +40,7 @@ export function PolicySelector({ onSelect, onBack }: { onSelect: (type: PolicyTy
             </button>
           )}
           <div className="max-w-2xl mt-4">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[var(--color-forest)]">New document · Step 2 of 2</p>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[var(--color-forest)]">New document · Step 2 of 3</p>
             <h1 className="font-display text-[clamp(2rem,4vw,3rem)] leading-[1.08] tracking-tight font-semibold mt-3">Choose the policy you need to build.</h1>
             <p className="mt-3 max-w-xl text-[15px] leading-[1.6] text-[var(--color-ink-2)]">Start with a guided structure calibrated to the policy’s subject matter, then tailor every commitment, target and approval detail.</p>
           </div>
