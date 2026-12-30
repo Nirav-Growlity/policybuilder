@@ -60,7 +60,7 @@ export function StepExport({ onCoverEditingChange }: { onCoverEditingChange?: (e
   }, [editing, onCoverEditingChange]);
 
   // The editor draws the cover itself; saving one must not look like a changed policy to it.
-  const editorPolicy = React.useMemo<Policy>(() => ({ ...policy, activeCoverVariant: "manual", coverComposition: undefined, aiCoverComposition: undefined, editedAICovers: undefined }), [policy]);
+  const editorPolicy = React.useMemo<Policy>(() => ({ ...policy, activeCoverVariant: "manual", coverComposition: undefined, aiCoverComposition: undefined, editedAICovers: undefined, madeAICovers: undefined }), [policy]);
   if (coverEditorRequest) {
     const { variant, composition, requestId, openedOver } = coverEditorRequest;
     return <CoverEditor

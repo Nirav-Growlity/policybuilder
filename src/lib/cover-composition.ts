@@ -539,11 +539,14 @@ export function removeLegacyThemeGradient(composition: CoverComposition): CoverC
 
 /** How many edited AI covers a policy keeps besides the one in use. The oldest go first. */
 export const KEPT_AI_COVERS = 20;
+/** How many AI covers a policy remembers as made for it. The oldest go first. */
+export const MADE_AI_COVERS = 50;
 
 /** The policy as it is sent to exports and to the AI, which only need the covers in use. */
 export function withoutKeptCovers(policy: Policy): Policy {
-  const { editedAICovers, ...rest } = policy;
+  const { editedAICovers, madeAICovers, ...rest } = policy;
   void editedAICovers;
+  void madeAICovers;
   return rest;
 }
 
@@ -551,11 +554,14 @@ export function normalizePolicyCovers(policy: Policy): Policy {
   const coverComposition = normalizeCoverComposition(policy.coverComposition);
   const aiCoverComposition = normalizeCoverComposition(policy.aiCoverComposition);
   const kept = Array.isArray(policy.editedAICovers) ? policy.editedAICovers.slice(0, KEPT_AI_COVERS).flatMap((cover) => normalizeCoverComposition(cover) ?? []) : [];
+  // An empty list stays: it says that no cover was made for this policy, whichever ones it holds.
+  const made = Array.isArray(policy.madeAICovers) ? [...new Set(policy.madeAICovers.filter((id) => typeof id === "string" && id && !id.startsWith("data:")))].slice(0, MADE_AI_COVERS) : undefined;
   return {
     ...policy,
     coverComposition,
     aiCoverComposition,
     ...("editedAICovers" in policy ? { editedAICovers: kept.length ? kept : undefined } : {}),
+    ...("madeAICovers" in policy ? { madeAICovers: made } : {}),
     activeCoverVariant: policy.activeCoverVariant === "ai" && aiCoverComposition ? "ai" : "manual",
   };
 }

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { arrivingAICover, chosenFields, coverFields, createCoverWriter, settledComposition, type CoverDoc, type CoverSnapshot } from "../components/builder/cover-editor-state";
 import { toAuthoredCover } from "./authored-cover";
-import { KEPT_AI_COVERS, normalizeCoverComposition, normalizePolicyCovers, withoutKeptCovers } from "./cover-composition";
-import { aiCoverCards, cardChange, coverOrigin, deletedCardChange, isEditedAICover, originalCardChange, withAICover } from "./kept-ai-covers";
+import { KEPT_AI_COVERS, MADE_AI_COVERS, normalizeCoverComposition, normalizePolicyCovers, withoutKeptCovers } from "./cover-composition";
+import { aiCoverCards, cardChange, coverOrigin, deletedCardChange, isEditedAICover, keepingOwnCovers, madeCoversChange, originalCardChange, ownCoverPictures, splitCoverCards, withAICover } from "./kept-ai-covers";
 import { makeSamplePolicy } from "./store";
 import type { CoverComposition, CoverLibraryItem, Policy } from "./types";
 
@@ -167,4 +167,69 @@ test("the kept covers are cleaned, limited, and stay out of exports and AI reque
   assert.equal(next.editedAICovers?.length, KEPT_AI_COVERS);
   assert.equal(next.editedAICovers?.[0].background.assetId, "picture-a", "the newest is first, the oldest goes");
   assert.equal("editedAICovers" in withCovers({}), false);
+});
+
+const groups = (policy: Policy, from = items) => {
+  const { own, others } = splitCoverCards(aiCoverCards(from, policy), ownCoverPictures(policy));
+  return [own.map(({ id }) => id), others.map(({ id }) => id)];
+};
+/** What the panel does when a card is picked. */
+const pick = (policy: Policy, id: string, from = items) => apply(policy, keepingOwnCovers(policy, cardChange(policy, cardOf(policy, id, from))));
+
+test("the covers made for a policy are apart from those of other policies", () => {
+  const policy = withCovers({ madeAICovers: ["picture-b"], aiCoverComposition: edited(A), editedAICovers: [] });
+  assert.deepEqual(groups(policy), [["b"], ["a"]], "an edited version of another policy's cover stays with the others");
+  const gone = groups(policy, [items[1]]);
+  assert.deepEqual([gone[0].length, gone[1]], [2, []], "a cover only this policy has is its own");
+  assert.deepEqual(groups(withCovers({ madeAICovers: [], aiCoverComposition: A })), [[], ["a", "b"]], "an empty list is not an old policy");
+});
+
+test("an old policy has the covers it holds, and no card moves because another one was picked", () => {
+  const start = withCovers({ aiCoverComposition: A });
+  assert.deepEqual([start.madeAICovers, "madeAICovers" in start, groups(start)], [undefined, false, [["a"], ["b"]]]);
+  const picked = pick(start, "b");
+  assert.deepEqual([picked.madeAICovers, groups(picked)], [["picture-a"], [["a"], ["b"]]]);
+  assert.deepEqual(groups(pick(picked, "a")), [["a"], ["b"]]);
+
+  const none = withCovers({});
+  const chosen = pick(none, "a");
+  assert.deepEqual([chosen.madeAICovers, groups(chosen)], [[], [[], ["a", "b"]]]);
+  assert.deepEqual(groups(normalizePolicyCovers(JSON.parse(JSON.stringify(chosen)) as Policy)), [[], ["a", "b"]], "also after a reload");
+
+  const both = withCovers({ aiCoverComposition: edited(A), editedAICovers: [edited(B)] });
+  const original = apply(both, keepingOwnCovers(both, originalCardChange(both, items, "b")));
+  assert.deepEqual(groups(original), [["a", "b"], []]);
+});
+
+test("a new cover is added to the ones made before, once", () => {
+  const old = withCovers({ aiCoverComposition: A });
+  const change = madeCoversChange(old, ["picture-c"]);
+  assert.deepEqual(change, { madeAICovers: ["picture-c", "picture-a"] });
+  assert.equal(madeCoversChange(apply(old, change!), ["picture-c"]), undefined);
+  assert.equal(madeCoversChange(old, []), undefined);
+});
+
+test("editing another card from the editor writes down what an old policy had, and discarding keeps it", () => {
+  const start = withCovers({ aiCoverComposition: A });
+  const writer = createCoverWriter();
+  let policy = start;
+  const write = (fields: Partial<CoverSnapshot>) => { policy = apply(policy, writer.write(policy, fields)); };
+  write(coverFields(doc(edited(B))));
+  write(coverFields(doc(edited(B, "Again"))));
+  assert.deepEqual([policy.madeAICovers, groups(policy)], [["picture-a"], [["a"], ["b"]]]);
+  write({});
+  assert.deepEqual([policy.aiCoverComposition, policy.madeAICovers], [start.aiCoverComposition, ["picture-a"]]);
+
+  const same = createCoverWriter();
+  assert.equal("madeAICovers" in same.write(start, coverFields(doc(edited(A)))), false, "editing its own cover needs no note");
+});
+
+test("the list of made covers is cleaned, limited, and stays out of exports and AI requests", () => {
+  const many = Array.from({ length: MADE_AI_COVERS + 5 }, (_, index) => `picture-${index}`);
+  const policy = withCovers({ madeAICovers: ["", "data:image/png;base64,AA", 7 as unknown as string, "new", "new", ...many] });
+  assert.equal(policy.madeAICovers?.length, MADE_AI_COVERS);
+  assert.deepEqual(policy.madeAICovers?.slice(0, 2), ["new", "picture-0"], "the newest are kept");
+  assert.equal("madeAICovers" in withoutKeptCovers(policy), false);
+  assert.equal(withCovers({ madeAICovers: "no" as unknown as string[] }).madeAICovers, undefined);
+  assert.equal("madeAICovers" in withCovers({}), false);
 });

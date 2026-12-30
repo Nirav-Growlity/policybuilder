@@ -589,6 +589,8 @@ export interface Policy {
   aiCoverComposition?: CoverComposition;
   /** AI covers the user edited in this policy and then swapped for another one, newest first. */
   editedAICovers?: CoverComposition[];
+  /** Picture asset ids of the AI covers made for this policy, newest first. */
+  madeAICovers?: string[];
   activeCoverVariant?: "manual" | "ai";
   /** The user picked the cover, so an automatic AI cover must not replace it. */
   coverChosen?: true;

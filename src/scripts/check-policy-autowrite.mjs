@@ -9,7 +9,7 @@ import { calculatePolicyProgress } from "../lib/policycraft-progress.ts";
 import { parseImportedPolicyHtml } from "../lib/docx/parse.ts";
 import { createEmptyManual, createEmptySop } from "../lib/sop/initial-manual.ts";
 import { createEmptyChapter, createEmptyHandbook } from "../lib/handbook/initial-handbook.ts";
-import { enterCoverEditor, launchBrowser, openBuilder } from "./cover-editor-fixture.mjs";
+import { enterCoverEditor, launchBrowser, openBuilder, storedAICover } from "./cover-editor-fixture.mjs";
 import { settleMotion } from "./settle-motion.mjs";
 
 const out = process.argv[2] || "../.scratch/policy-autowrite/shots";
@@ -1004,6 +1004,76 @@ const parts = {
   },
 
   /** Stop before its turn pays for nothing. Stop while it is made keeps what is paid for. */
+  /** The organization has an older cover of this type: it is listed apart, and looking at the covers pays for nothing. */
+  async madeGroups(browser) {
+    const errors = [];
+    const counted = {};
+    const older = await storedAICover();
+    const withOlder = (options) => createWithCover(browser, { library: [{ name: "Older cover", composition: older.policy.aiCoverComposition }], stored: older.stored, ...options });
+    const coverSection = async ({ page, mode }) => { await mode("Design"); await page.getByRole("button", { name: /^Cover\b/ }).or(page.getByRole("tab", { name: /^Cover\b/ })).first().click(); await page.getByRole("heading", { name: "Cover", exact: true }).waitFor(); };
+    const groups = ({ page }) => ({ panel: page.getByRole("region", { name: "Saved AI covers" }), own: page.getByRole("list", { name: "This policy" }).getByRole("listitem"), others: page.getByRole("list", { name: /^Other .+ covers$/ }).getByRole("listitem") });
+    const apart = async (session, label) => {
+      const { own, others } = groups(session);
+      await session.until(async () => await own.count() === 1 && await others.count() === 1, `${label}: one cover in each group`);
+      assert.equal(await others.getByRole("button", { name: /^(Use )?Older cover/ }).count() > 0, true, `${label}: the older one is with the others`);
+      assert.equal(await own.getByRole("button", { name: /Older cover/ }).count(), 0, label);
+    };
+    for (const theme of ["light", "dark"]) {
+      const session = await withOlder({ theme });
+      const { page, cover, covers, saved, until } = session;
+      const { panel, own, others } = groups(session);
+      await session.made();
+      await coverSection(session);
+      await panel.getByRole("status").filter({ hasText: "The cover for this policy is being made." }).waitFor();
+      await until(async () => await others.count() === 1, "the older cover is listed");
+      assert.equal(await own.count(), 0);
+      assert.ok(await page.getByRole("button", { name: "Generating…" }).isDisabled());
+      assert.equal(covers(), 1, "during");
+      cover.release();
+      await session.arrived();
+      await apart(session, "after it arrived");
+      await session.mode("Review & export");
+      await coverSection(session);
+      await apart(session, "opened again");
+      assert.equal(covers(), 1, "after");
+      await page.setViewportSize({ width: 1440, height: 1100 });
+      await panel.scrollIntoViewIfNeeded();
+      await others.first().scrollIntoViewIfNeeded();
+      await settleMotion(page, { timeout: 1500 });
+      await sleep(500);
+      await page.screenshot({ path: `${coverShots}/groups-${theme}.png` });
+      const made = saved().madeAICovers;
+      assert.equal(made.length, 1);
+      await others.getByRole("button", { name: "Use Older cover" }).click();
+      await until(() => saved().aiCoverComposition.background.assetId === older.policy.aiCoverComposition.background.assetId, "the older cover is used");
+      await apart(session, "the older one in use");
+      await own.getByRole("button", { name: /^Use / }).click();
+      await until(() => saved().aiCoverComposition.background.assetId === made[0], "and the new one again");
+      await apart(session, "the new one in use again");
+      assert.deepEqual([covers(), saved().madeAICovers], [1, made]);
+      counted[theme] = covers();
+      errors.push(...session.errors);
+      await session.close();
+    }
+    // It arrived while the user was elsewhere: it is still this policy's cover.
+    const session = await withOlder();
+    await session.made();
+    await session.written(session.total, session.total);
+    await session.leave();
+    session.cover.release();
+    await session.until(() => session.library() === 2, "kept in the library");
+    await session.visit();
+    await coverSection(session);
+    await apart(session, "arrived while away");
+    assert.ok(await session.page.getByRole("button", { name: "Generate AI cover" }).isEnabled(), "nothing is being made any more");
+    await session.until(() => session.saved().madeAICovers?.length === 1, "written down with the policy");
+    assert.equal(session.covers(), 1);
+    counted.away = session.covers();
+    errors.push(...session.errors);
+    await session.close();
+    return { part: "madeGroups", covers: counted, errors };
+  },
+
   async madeStop(browser) {
     const early = await createWithCover(browser, { plan: () => ({ hold: true }) });
     await early.coverRow("Queued");
@@ -1110,6 +1180,8 @@ const parts = {
         await session.visit();
         await session.mode("Design");
         await page.getByRole("button", { name: /^Cover\b/ }).or(page.getByRole("tab", { name: /^Cover\b/ })).first().click();
+        assert.ok(await page.getByRole("button", { name: "Generating…" }).isDisabled(), "no second one while the first is on its way");
+        assert.equal(session.covers(), 1);
         await page.getByRole("button", { name: "Standard", exact: true }).or(page.getByRole("radio", { name: "Standard", exact: true })).first().click();
         await session.until(() => session.saved().coverChosen, "the choice is saved");
         session.cover.release();

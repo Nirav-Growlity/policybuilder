@@ -9,6 +9,7 @@ import type { CoverMaker } from "@/lib/ai/policy-writer";
 import { persistCoverArtwork, saveAICoverToLibrary } from "@/lib/ai-cover-library";
 import { getPolicyProfile } from "@/lib/constants";
 import { withoutKeptCovers } from "@/lib/cover-composition";
+import { coverPictures, madeCoversChange, ownCoverPictures } from "@/lib/kept-ai-covers";
 import { getOpenPolicy, policyCraftScopeKey, policyCraftUrl, usePolicyCraftScope, whileThisPolicyIsOpen, type OpenPolicy } from "@/lib/policycraft-client-scope";
 import { openDraftVersion, savePendingChanges } from "@/lib/policycraft-navigation-flush";
 import { useBuilder } from "@/lib/store";
@@ -97,12 +98,28 @@ export function showCoverGeneration(): () => void {
  * was asked for in, so coming back pays for no second. In memory only: a reload forgets it.
  */
 const unusedCovers = new Map<string, Promise<CoverComposition>>();
+/** The same, until the policy lists that cover as made for it. The user choosing a cover does not end this one. */
+const unlistedCovers = new Map<string, Promise<CoverComposition>>();
+const arrived = new WeakSet<Promise<CoverComposition>>();
 const coverKey = (scope: PolicyCraftWorkspaceScope | null) => scope?.documentId ? `${policyCraftScopeKey(scope)}:${scope.documentId}` : "";
 
 useBuilder.subscribe(({ policy }, before) => {
   if (policy === before.policy || !unusedCovers.size || mayGenerateCoverAutomatically({ policy, coverEditorOpened: false })) return;
   unusedCovers.delete(coverKey(usePolicyCraftScope.getState().scope));
 });
+
+/** Lists covers as made for the open policy. `before` is that policy from before one of them was applied to it. */
+function recordMadeCovers(pictures: string[], before = useBuilder.getState().policy) {
+  const { policy, updatePolicy } = useBuilder.getState();
+  const change = madeCoversChange({ ...policy, madeAICovers: policy.madeAICovers ?? ownCoverPictures(before) }, pictures);
+  if (change) updatePolicy(() => change);
+}
+
+/** Lists the cover that `making` gave as made for the open policy, which `key` stands for. */
+function listMadeCover(key: string, making: Promise<CoverComposition>, cover: CoverComposition, before?: Policy) {
+  recordMadeCovers(coverPictures(cover), before);
+  if (unlistedCovers.get(key) === making) unlistedCovers.delete(key);
+}
 
 /**
  * A cover belongs to the policy it was asked for. When that was left, nothing is applied and the library keeps it, unless
@@ -113,16 +130,21 @@ export async function generateAndApplyAICover(policy: Policy, onApply: AICoverHa
   const key = coverKey(scope);
   const making = generateAICoverComposition(policy, scope);
   const forget = () => { if (unusedCovers.get(key) === making) unusedCovers.delete(key); };
-  if (key) unusedCovers.set(key, making);
-  making.catch(forget);
+  if (key) { unusedCovers.set(key, making); unlistedCovers.set(key, making); }
+  making.then(() => arrived.add(making), () => { forget(); if (unlistedCovers.get(key) === making) unlistedCovers.delete(key); });
   const composition = await making;
   if (isOpen()) {
-    await onApply(composition);
+    const before = useBuilder.getState().policy;
+    const applying = onApply(composition);
+    // After it, so that whoever applies still finds the policy as it left it, and at once, so that one save has both.
+    listMadeCover(key, making, composition, before);
+    await applying;
     forget();
     return composition;
   }
   const now = usePolicyCraftScope.getState().scope;
   const isBack = coverKey(now) === key && openDraftVersion(now?.documentId) !== undefined;
+  if (isBack) listMadeCover(key, making, composition);
   if (isBack && !useBuilder.getState().policy.aiCoverComposition) {
     // Shown until it is kept, or the AI covers panel would keep it as well. After a failure that panel does it later.
     const end = showCoverGeneration();
@@ -157,7 +179,7 @@ const applyArriving: AICoverHandler = (cover) => useBuilder.getState().updatePol
  * The AI cover saved with the policy, which another window can have made after this one opened it. Without one it fails
  * when another window saved the policy since: a cover made here could not be saved with it.
  */
-async function storedAICover(scope: PolicyCraftWorkspaceScope): Promise<CoverComposition | undefined> {
+async function storedAICover(scope: PolicyCraftWorkspaceScope): Promise<Policy | undefined> {
   let document: { lockVersion?: number; state?: { policy?: Policy } } | undefined;
   try {
     const response = await fetch(policyCraftUrl(`/api/policycraft/documents/${encodeURIComponent(scope.documentId!)}`, scope), { cache: "no-store" });
@@ -165,8 +187,8 @@ async function storedAICover(scope: PolicyCraftWorkspaceScope): Promise<CoverCom
   } catch {
     return undefined;
   }
-  const stored = document?.state?.policy?.aiCoverComposition;
-  if (stored) return stored;
+  const stored = document?.state?.policy;
+  if (stored?.aiCoverComposition) return stored;
   const isNewer = () => Number(document?.lockVersion) > (openDraftVersion(scope.documentId) ?? Infinity);
   // It can be this window's own save, whose answer is still on its way.
   if (isNewer()) await savePendingChanges().catch(() => undefined);
@@ -181,10 +203,18 @@ function makeAutomaticCover(open: OpenPolicy, scope: PolicyCraftWorkspaceScope):
   const make = async () => {
     const stored = scope.documentId ? await storedAICover(scope) : undefined;
     if (getOpenPolicy() !== open) throw new Error(LEFT);
-    if (stored) { await applyArriving(stored); return stored; }
+    if (stored) {
+      const cover = stored.aiCoverComposition!;
+      const { madeAICovers } = stored;
+      if (madeAICovers) useBuilder.getState().updatePolicy((policy) => ({ madeAICovers: [...new Set([...madeAICovers, ...policy.madeAICovers ?? []])] }));
+      else recordMadeCovers(ownCoverPictures(stored));
+      await applyArriving(cover);
+      return cover;
+    }
     if (earlier) {
       const cover = await earlier;
       if (getOpenPolicy() !== open) throw new Error(LEFT);
+      listMadeCover(coverKey(scope), earlier, cover);
       if (mayGenerateCoverAutomatically(useBuilder.getState())) await applyArriving(cover);
       return cover;
     }
@@ -250,6 +280,20 @@ export const createdPolicyCover: CoverMaker = {
   make: generateAICoverInTurn,
 };
 
+/**
+ * For a cover asked for in an earlier visit to this policy: until it arrives it shows as being made here too, so nobody
+ * asks for a second, and then it is listed as made for the policy. Returns what ends the showing.
+ */
+export function followEarlierCover(scope: PolicyCraftWorkspaceScope | null): (() => void) | undefined {
+  const key = coverKey(scope);
+  const making = unlistedCovers.get(key);
+  if (!making) return undefined;
+  const isOpen = whileThisPolicyIsOpen();
+  const end = arrived.has(making) ? () => {} : showCoverGeneration();
+  void making.then((cover) => { if (isOpen()) listMadeCover(key, making, cover); }).catch(() => undefined).finally(end);
+  return end;
+}
+
 export function AICoverWorkflow({
   policy,
   onApply,
@@ -281,6 +325,8 @@ export function AICoverWorkflow({
       setSavingLibrary(false);
     }
   }, [policy.policyType, scope]);
+
+  React.useEffect(() => followEarlierCover(scope), [scope]);
 
   const generate = React.useCallback(async () => {
     setGenerating(true);

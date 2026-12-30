@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AICoverWorkflow, createdPolicyCover, generateAndApplyAICover, generateAutomaticAICover, generateRequestedAICover, showCoverGeneration } from "./ai-cover-workflow";
+import { AICoverWorkflow, createdPolicyCover, followEarlierCover, generateAndApplyAICover, generateAutomaticAICover, generateRequestedAICover, showCoverGeneration } from "./ai-cover-workflow";
 import { makeSamplePolicy, useBuilder } from "@/lib/store";
 import { closeOpenPolicy, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
 import { registerNavigationFlush } from "@/lib/policycraft-navigation-flush";
@@ -123,13 +123,13 @@ test("a cover being made is only shown in the policy it is for", () => {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
 
-/** The open policy with a faked server. `server.stored` is the cover another window saved with the policy. */
-async function withServer(run: (server: { covers: { policy: Policy; arrive: (response: Response) => void }[]; library: number; stored?: CoverComposition; version?: number }) => Promise<void>) {
+/** The open policy with a faked server. `server.stored` is the cover another window saved with the policy, `storedMade` the covers listed there as made for it. */
+async function withServer(run: (server: { covers: { policy: Policy; arrive: (response: Response) => void }[]; library: number; stored?: CoverComposition; storedMade?: string[]; version?: number }) => Promise<void>) {
   const originalFetch = globalThis.fetch;
   const server: Parameters<typeof run>[0] = { covers: [], library: 0 };
   globalThis.fetch = async (input, init) => {
     const { pathname } = new URL(String(input), "https://policycraft.invalid");
-    if (pathname.startsWith("/api/policycraft/documents/")) return Response.json({ document: { lockVersion: server.version, state: { policy: { aiCoverComposition: server.stored } } } });
+    if (pathname.startsWith("/api/policycraft/documents/")) return Response.json({ document: { lockVersion: server.version, state: { policy: { aiCoverComposition: server.stored, madeAICovers: server.storedMade } } } });
     if (pathname === "/api/policycraft/ai-cover") return await new Promise<Response>((resolve) => { server.covers.push({ policy: (JSON.parse(String(init!.body)) as { policy: Policy }).policy, arrive: resolve }); });
     if (init?.method !== "POST") return Response.json({ templates: [] });
     server.library += 1;
@@ -429,4 +429,140 @@ test("waiting for another window ends after four minutes, without a request", as
   server.covers[0].arrive(madeCover());
   await settle();
   leave();
+}));
+
+const PICTURE: CoverComposition = { ...COMPOSITION, background: { ...COMPOSITION.background, assetId: "art-new" } };
+const pictured = (assetId = "art-new") => Response.json({ composition: { ...PICTURE, background: { ...PICTURE.background, assetId } } });
+
+/** How often the list of made covers was written while `run` ran. */
+async function writes(run: () => Promise<void>): Promise<number> {
+  let count = 0;
+  const stop = useBuilder.subscribe(({ policy }, before) => { if (JSON.stringify(policy.madeAICovers) !== JSON.stringify(before.policy.madeAICovers)) count += 1; });
+  try { await run(); } finally { stop(); }
+  return count;
+}
+
+test("an automatic and a requested cover are written down as made for the policy, once", async () => withServer(async (server) => {
+  const leave = visit("made");
+  assert.equal(await writes(async () => {
+    const cover = generateAutomaticAICover();
+    await settle();
+    server.covers[0].arrive(pictured());
+    await cover;
+  }), 1);
+  assert.deepEqual(policyNow().madeAICovers, ["art-new"]);
+  const requested = generateRequestedAICover(policyNow(), (next) => { edit({ aiCoverComposition: next }); }, { ...FIRST, documentId: "made" });
+  await settle();
+  server.covers[1].arrive(pictured("art-second"));
+  await requested;
+  assert.deepEqual(policyNow().madeAICovers, ["art-second", "art-new"]);
+  assert.equal(server.covers.length, 2);
+  assert.equal(server.covers[1].policy.madeAICovers, undefined, "the AI is not sent the list");
+  leave();
+}));
+
+test("a cover that replaces the one of an old policy keeps that one as the policy's own", async () => withServer(async (server) => {
+  const leave = visit("made-old", { policy: { aiCoverComposition: { ...PICTURE, background: { ...PICTURE.background, assetId: "art-old" } }, coverChosen: true } });
+  const requested = generateRequestedAICover(policyNow(), (next) => { edit({ aiCoverComposition: next }); }, { ...FIRST, documentId: "made-old" });
+  await settle();
+  server.covers[0].arrive(pictured());
+  await requested;
+  assert.deepEqual(policyNow().madeAICovers, ["art-new", "art-old"]);
+  leave();
+}));
+
+test("the cover another window stored counts as made for the policy", async () => withServer(async (server) => {
+  server.stored = PICTURE;
+  await generateAutomaticAICover();
+  assert.deepEqual(policyNow().madeAICovers, ["art-new"]);
+}));
+
+test("a cover that arrives after coming back is written down there, also when another one was chosen", async () => withServer(async (server) => {
+  for (const [index, chosen] of [undefined, true].entries()) {
+    let leave = visit(`made-back-${index}`);
+    generateAutomaticAICover().catch(() => {});
+    await settle();
+    leave();
+    leave = visit(`made-back-${index}`);
+    if (chosen) edit({ coverChosen: true });
+    assert.equal(await writes(async () => { server.covers[index].arrive(pictured()); await settle(); }), 1);
+    assert.deepEqual(policyNow().madeAICovers, ["art-new"]);
+    leave();
+  }
+}));
+
+test("a cover that arrives in another policy is not written down there, and is when its own policy takes it", async () => withServer(async (server) => {
+  let leave = visit("made-own");
+  generateAutomaticAICover().catch(() => {});
+  await settle();
+  leave();
+  leave = visit("made-other");
+  assert.equal(await writes(async () => { server.covers[0].arrive(pictured()); await settle(); }), 0);
+  assert.equal(policyNow().madeAICovers, undefined);
+  leave();
+  leave = visit("made-own");
+  assert.equal(await writes(async () => { await generateAutomaticAICover(); }), 1);
+  assert.deepEqual([policyNow().madeAICovers, server.covers.length], [["art-new"], 1]);
+  leave();
+}));
+
+/** The AI cover button as it is while Design is open: whether it waits, and what closes Design. */
+const making = () => useBuilder.getState().isAICoverGenerating;
+const openDesign = (documentId: string) => followEarlierCover({ ...FIRST, documentId }) ?? (() => {});
+
+test("coming back shows the cover that is still being made, also after another one was chosen", async () => withServer(async (server) => {
+  const old = { aiCoverComposition: { ...PICTURE, background: { ...PICTURE.background, assetId: "art-old" } } };
+  const starts = { automatic: () => generateAutomaticAICover(), requested: () => generateRequestedAICover(policyNow(), (next) => { edit({ aiCoverComposition: next }); }, { ...FIRST, documentId: "follow-requested" }) };
+  for (const [index, [name, start]] of Object.entries(starts).entries()) {
+    const policy = name === "requested" ? old : {};
+    let leave = visit(`follow-${name}`, { policy });
+    start().catch(() => {});
+    await settle();
+    leave();
+    assert.equal(making(), false);
+    leave = visit(`follow-${name}`, { policy });
+    let close = openDesign(`follow-${name}`);
+    assert.equal(making(), true, `${name}: back`);
+    edit({ coverChosen: true, activeCoverVariant: "manual" });
+    close();
+    assert.equal(making(), false, `${name}: Design closed`);
+    close = openDesign(`follow-${name}`);
+    assert.equal(making(), true, `${name}: after a choice`);
+    server.covers[index].arrive(pictured());
+    await settle();
+    assert.equal(making(), false, `${name}: arrived`);
+    assert.deepEqual(policyNow().madeAICovers, name === "requested" ? ["art-new", "art-old"] : ["art-new"]);
+    assert.equal(server.covers.length, index + 1);
+    close();
+    leave();
+  }
+}));
+
+test("a cover that fails or arrives while the user is away does not keep the button waiting", async () => withServer(async (server) => {
+  for (const [index, answer] of [pictured(), Response.json({ error: "No." }, { status: 500 })].entries()) {
+    const id = `follow-away-${index}`;
+    const policy = { aiCoverComposition: { ...PICTURE, background: { ...PICTURE.background, assetId: "art-old" } }, coverChosen: true as const };
+    let leave = visit(id, { policy });
+    generateRequestedAICover(policyNow(), () => {}, { ...FIRST, documentId: id }).catch(() => {});
+    await settle();
+    leave();
+    leave = visit("follow-elsewhere");
+    server.covers[index].arrive(answer);
+    await settle();
+    leave();
+    leave = visit(id, { policy });
+    const close = openDesign(id);
+    assert.equal(making(), false);
+    await settle();
+    assert.deepEqual(policyNow().madeAICovers, index ? undefined : ["art-new", "art-old"]);
+    close();
+    leave();
+  }
+}));
+
+test("a cover from another policy that another window picked is not taken for the policy's own", async () => withServer(async (server) => {
+  server.stored = PICTURE;
+  server.storedMade = [];
+  await generateAutomaticAICover();
+  assert.deepEqual(policyNow().madeAICovers, []);
 }));

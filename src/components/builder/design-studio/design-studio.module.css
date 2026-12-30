@@ -153,6 +153,8 @@
 
 /* ── AI covers ──────────────────────────────────────── */
 .coverLibrary { display: flex; flex-direction: column; gap: 10px; }
+.coverGroupHead { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; }
+.coverGroupTitle { margin: 0; color: var(--pc-text); font: 650 12.5px/1.4 var(--pc-font); }
 .coverGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; padding: 0; list-style: none; }
 .coverCard { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
 .coverThumb { position: relative; display: block; width: 100%; aspect-ratio: 210 / 297; overflow: hidden; border: 1px solid var(--pc-divider); border-radius: 10px; background: #fff; cursor: pointer; padding: 0; transition: transform 220ms cubic-bezier(.22, 1, .36, 1), box-shadow 220ms ease; }

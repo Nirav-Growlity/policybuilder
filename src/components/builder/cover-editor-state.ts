@@ -1,5 +1,5 @@
 import { normalizeCoverComposition } from "@/lib/cover-composition";
-import { withAICover } from "@/lib/kept-ai-covers";
+import { keepingOwnCovers, withAICover } from "@/lib/kept-ai-covers";
 import type { CoverComposition, Policy } from "@/lib/types";
 import type { PolicyValues } from "./cover-editor/policy-values";
 
@@ -23,7 +23,7 @@ export type CoverHistory = { past: CoverDoc[]; present: CoverDoc; future: CoverD
 export const HISTORY_LIMIT = 100;
 
 /** The policy fields the editor may change. */
-export type CoverSnapshot = Pick<Policy, "coverComposition" | "aiCoverComposition" | "editedAICovers" | "activeCoverVariant" | "coverChosen">;
+export type CoverSnapshot = Pick<Policy, "coverComposition" | "aiCoverComposition" | "editedAICovers" | "madeAICovers" | "activeCoverVariant" | "coverChosen">;
 
 const sameJson = (left: unknown, right: unknown) => left === right || JSON.stringify(left) === JSON.stringify(right);
 
@@ -86,7 +86,8 @@ export function createCoverWriter() {
       const fields = wanted.aiCoverComposition ? { ...wanted, ...withAICover(replaced, wanted.aiCoverComposition) } : wanted;
       const patch = { ...before, ...fields };
       before = Object.fromEntries((Object.keys(fields) as (keyof CoverSnapshot)[]).map((key) => [key, replaced[key]]));
-      return patch;
+      // Not part of what going back undoes: it says which covers were the policy's own, and going back keeps that true.
+      return keepingOwnCovers(current, patch);
     },
     /** What is stored now is what going back returns to. */
     keep() {

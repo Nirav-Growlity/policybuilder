@@ -71,6 +71,33 @@ export function withAICover({ aiCoverComposition: current, editedAICovers = [] }
   return { aiCoverComposition: next, ...(away.length === editedAICovers.length && away.every((kept, index) => kept === editedAICovers[index]) ? {} : { editedAICovers: away }) };
 }
 
+type OwnCovers = AICovers & Pick<Policy, "madeAICovers">;
+
+export const coverPictures = (...covers: (CoverComposition | undefined)[]): string[] => [...new Set(covers.flatMap((cover) => (cover && coverOrigin(cover).picture) || []))];
+
+/** The pictures of the covers made for this policy. A policy from before this was written down has the ones it holds. */
+export function ownCoverPictures({ madeAICovers, aiCoverComposition, editedAICovers = [] }: OwnCovers): string[] {
+  return madeAICovers ?? coverPictures(aiCoverComposition, ...editedAICovers);
+}
+
+/** The change that writes down that covers with these pictures were made for the policy. None when it has them all. */
+export function madeCoversChange(policy: OwnCovers, pictures: readonly string[]): Pick<Policy, "madeAICovers"> | undefined {
+  const own = ownCoverPictures(policy);
+  const added = pictures.filter((picture) => !own.includes(picture));
+  return added.length ? { madeAICovers: [...added, ...own] } : undefined;
+}
+
+/**
+ * `change`, and with it what was the policy's own, where that is not written down yet and the change would lose track of
+ * it. A card must not move to the other group because another one was picked.
+ */
+export function keepingOwnCovers<T extends Partial<Policy>>(policy: OwnCovers, change: T): T {
+  if (policy.madeAICovers) return change;
+  const own = ownCoverPictures(policy);
+  const after = ownCoverPictures({ ...policy, ...change });
+  return own.length === after.length && own.every((picture) => after.includes(picture)) ? change : { ...change, madeAICovers: own };
+}
+
 /** The library's cover that a cover of the policy was made from. */
 export function libraryItemOf(items: readonly CoverLibraryItem[], composition: CoverComposition | undefined): CoverLibraryItem | undefined {
   if (!composition) return undefined;
@@ -108,6 +135,12 @@ export function aiCoverCards(items: readonly CoverLibraryItem[], { aiCoverCompos
     } else if (edited) own.push({ id: `own-${coverOrigin(composition).look}`, composition, edited, current });
   }
   return [...own, ...cards];
+}
+
+/** The cards of the covers made for this policy, and the others. A cover that only this policy has is its own. */
+export function splitCoverCards(cards: readonly AICoverCard[], pictures: readonly string[]): { own: AICoverCard[]; others: AICoverCard[] } {
+  const isOwn = ({ item }: AICoverCard) => !item || coverPictures(item.composition).some((picture) => pictures.includes(picture));
+  return { own: cards.filter(isOwn), others: cards.filter((card) => !isOwn(card)) };
 }
 
 /** The cover to use or edit from a card. */
