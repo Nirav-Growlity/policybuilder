@@ -1,5 +1,5 @@
 import { useId, type CSSProperties, type SyntheticEvent } from "react";
-import { COVER_BACKGROUND_OVERSCAN, COVER_HEIGHT_MM, COVER_SOFT_SHADOW, COVER_WIDTH_MM, coverAssetIdFromReference, coverTextValue, type getCoverTextPresentation } from "@/lib/cover-composition";
+import { COVER_BACKGROUND_OVERSCAN, COVER_HEIGHT_MM, COVER_SOFT_SHADOW, COVER_TEXT_EDGE, COVER_WIDTH_MM, coverAssetIdFromReference, coverTextValue, type getCoverTextPresentation } from "@/lib/cover-composition";
 import { coverFallbackFont, coverGradientLine, coverHighlightBands, coverLineGradientEm, coverShapeGeometry, resolveCoverTextLayout } from "@/lib/cover-renderer";
 import { trimLogoImage, trimmedLogoSource } from "@/lib/logo-artwork";
 import type { PolicyCraftWorkspaceScope } from "@/lib/policycraft-access-types";
@@ -156,6 +156,8 @@ function TextContent({ element, policy, composition }: { element: CoverTextEleme
     lineHeight: element.lineHeight,
     letterSpacing: pt(presentation.letterSpacing),
     textShadow: softShadow,
+    // Older covers have always had a soft shadow here instead.
+    ...(composition.authored && presentation.edge ? { WebkitTextStroke: `${mm(COVER_TEXT_EDGE.widthMm)} ${COVER_TEXT_EDGE.color}`, paintOrder: "stroke fill" } : {}),
   };
   if (!gradient && !outline && !offsetShadow && !highlight) return <div style={style}>{lines.join("\n")}</div>;
 

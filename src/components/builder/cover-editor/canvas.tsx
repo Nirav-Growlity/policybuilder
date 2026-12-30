@@ -130,10 +130,11 @@ function EmptyText() {
   return preview ? null : <div className={styles.emptyText} aria-hidden="true" />;
 }
 
-/** The page border the template prints on the cover. */
+/** The page border the template prints on the cover. Covers from before the editor print without it. */
 function PrintFrame() {
   const { pageBorder: border, colors: { primary: accent } } = useTheme();
-  if (!border.enabled || !pageBorderAppliesToPage(border.scope, 0)) return null;
+  const without = useEditor((state) => shownComposition(state).pageBorder === false);
+  if (without || !border.enabled || !pageBorderAppliesToPage(border.scope, 0)) return null;
   return <div data-cover-print-frame="true" aria-hidden="true" className={styles.printFrame} style={{ inset: `${border.insetMm / COVER_WIDTH_MM * 100}cqw`, borderColor: border.color ?? accent, borderWidth: `${border.widthPt * (25.4 / 72) / COVER_WIDTH_MM * 100}cqw` }} />;
 }
 

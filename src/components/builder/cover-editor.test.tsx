@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { CoverEditor, createInitialCoverComposition, prepareCoverEditorComposition } from "./cover-editor";
 import { PolicyCoverPreview } from "@/components/policy/policy-preview";
 import { initialPolicy, makeSamplePolicy } from "@/lib/store";
+import { savedAICover } from "@/scripts/saved-ai-cover";
 import type { CoverComposition, Policy } from "@/lib/types";
 
 const editor = (policy: Policy, composition?: CoverComposition, slot: "manual" | "ai" = "manual") =>
@@ -63,4 +64,14 @@ test("the document preview shows the words and place chosen in the editor", () =
   const edited = withTitle(createInitialCoverComposition(policy), { x: 44, content: { kind: "literal", text: "Edited title" } });
   const markup = renderToStaticMarkup(<PolicyCoverPreview policy={{ ...policy, coverComposition: edited, activeCoverVariant: "manual" }} />);
   assert.match(markup.replace(/<[^>]+>/g, " ").replace(/\s+/g, " "), /Edited title/);
+});
+
+test("the canvas shows the page border only on covers that print it", () => {
+  const policy: Policy = { ...makeSamplePolicy(), templateBrandOverrides: { schemaVersion: 1, pageBorder: { enabled: true, widthPt: 2, insetMm: 10, scope: "all" } } };
+  const frame = /data-cover-print-frame/;
+  assert.match(editor(policy), frame);
+  assert.match(editor(policy, createInitialCoverComposition(policy)), frame);
+  const older = savedAICover("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL3zgAAAABJRU5ErkJggg==");
+  assert.doesNotMatch(editor(policy, older, "ai"), frame);
+  assert.doesNotMatch(editor(policy, prepareCoverEditorComposition(policy, older), "ai"), frame);
 });

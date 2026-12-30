@@ -7,8 +7,10 @@ import { clsx } from "clsx";
 import { toAuthoredCover } from "@/lib/authored-cover";
 import { policyCraftScopeKey, policyCraftUrl, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
 import { coverOrigin } from "@/lib/kept-ai-covers";
+import { knownLogoSize, measureLogo } from "@/lib/logo-artwork";
 import { savePendingChanges } from "@/lib/policycraft-navigation-flush";
 import type { CoverComposition, Policy } from "@/lib/types";
+import { coverAssetSource } from "@/components/policy/cover-layers";
 import { Canvas } from "./cover-editor/canvas";
 import { createCommands } from "./cover-editor/commands";
 import { EditorProvider, useEditor, useTools, type EditorTools } from "./cover-editor/context";
@@ -100,7 +102,31 @@ function PagePixels() {
 /** What Discard goes back to: the start, or the last time the user saved. */
 type Baseline = { doc: CoverDoc; stored: boolean; saved: boolean };
 
-export function CoverEditor({ policy, slot, composition, stored, onWrite, onClose, backTo = "review" }: CoverEditorProps) {
+/** The standard cover is laid out around the logo as it prints, so the logo's shape is read before anything is placed. */
+function useLogoShape(companyLogo: string | undefined): "reading" | "slow" | "ready" {
+  const scope = usePolicyCraftScope((state) => state.scope);
+  const source = coverAssetSource(companyLogo, scope);
+  const [shape, setShape] = React.useState<"reading" | "slow" | "ready">(() => typeof window === "undefined" || !source || knownLogoSize(source) ? "ready" : "reading");
+  const ready = shape === "ready";
+  React.useEffect(() => {
+    if (ready || !source) return undefined;
+    let open = true;
+    const finish = () => { if (open) setShape("ready"); };
+    // A logo that is slow to load does not keep the editor closed.
+    const timers = [setTimeout(() => setShape("slow"), 300), setTimeout(finish, 2000)];
+    void measureLogo(source).then(finish, finish);
+    return () => { open = false; timers.forEach(clearTimeout); };
+  }, [ready, source]);
+  return shape;
+}
+
+export function CoverEditor(props: CoverEditorProps) {
+  const shape = useLogoShape(props.policy.company.companyLogo);
+  if (shape === "ready") return <OpenCoverEditor {...props} />;
+  return shape === "slow" ? <p role="status" className="p-6 text-[13px] text-[var(--pc-muted)]">Opening the cover…</p> : null;
+}
+
+function OpenCoverEditor({ policy, slot, composition, stored, onWrite, onClose, backTo = "review" }: CoverEditorProps) {
   const scope = usePolicyCraftScope((state) => state.scope);
   const [opening] = React.useState(() => openingDoc(policy, slot, composition));
   const [baseline, setBaseline] = React.useState<Baseline>({ doc: opening, stored: stored && (slot === "manual" || Boolean(composition)), saved: false });

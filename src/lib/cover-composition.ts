@@ -59,6 +59,9 @@ export function coverFontHasBold(fontFamily: string): boolean {
 /** The soft shadow behind light text, in CSS pixels, as CSS `text-shadow` layers. */
 export const COVER_SOFT_SHADOW = [{ y: 1, blur: 2, opacity: 0.88 }, { y: 0, blur: 7, opacity: 0.55 }] as const;
 
+/** The thin dark edge behind the letters of older AI covers, centred on the outline of each letter. */
+export const COVER_TEXT_EDGE = { widthMm: 0.35, color: "rgba(0,0,0,.45)" } as const;
+
 /** What decides how a cover's text is drawn, besides the element itself. */
 export type CoverTextSource = Pick<CoverComposition, "sourceTemplateId" | "authored">;
 
@@ -66,6 +69,7 @@ export type CoverTextSource = Pick<CoverComposition, "sourceTemplateId" | "autho
  * What an element's text prints with. Every output draws from this, so effects
  * that do not go together are settled here: hollow letters have no gradient,
  * only solid letters have a shadow, and the offset shadow replaces the soft one.
+ * The thin edge gives way to an outline too, which is drawn in the same place.
  * Authored covers carry their own soft shadow; others made by AI always get it
  * as a contrast aid.
  */
@@ -90,6 +94,7 @@ export function getCoverTextPresentation(element: CoverTextElement, source: Cove
     hollow,
     offsetShadow,
     highlight: effects?.highlight,
+    edge: source.authored ? element.shadow === "edge" && solid && !offsetShadow && !outline : source.sourceTemplateId === "ai-generated",
     textShadow: hasShadow ? "0 1px 2px rgba(0,0,0,.88), 0 0 7px rgba(0,0,0,.55)" : undefined,
   };
 }
@@ -131,6 +136,17 @@ function normalizeOverlay(value: unknown): CoverOverlay | undefined {
 }
 
 const ROLES: readonly CoverElementRole[] = ["title", "titleLead", "titleLast", "titleAccent"];
+
+/** What the line breaks of a text depend on. */
+export function coverTextFit(value: string, { width, fontFamily, fontSize, bold, italic, letterSpacing }: Pick<CoverTextElement, "width" | "fontFamily" | "fontSize" | "bold" | "italic" | "letterSpacing">): string {
+  return [width, fontFamily, fontSize, bold, italic, letterSpacing, value].join("|");
+}
+
+function normalizeKeptLines(value: unknown): Pick<CoverTextElement, "keptLines"> {
+  const { lines, fit } = (value && typeof value === "object" ? value : {}) as { lines?: unknown; fit?: unknown };
+  if (typeof fit !== "string" || fit.length > COVER_MAX_TEXT_LENGTH + 300 || !Array.isArray(lines) || !lines.length || lines.length > 40 || !lines.every((line) => typeof line === "string" && line.length <= COVER_MAX_TEXT_LENGTH)) return {};
+  return { keptLines: { lines: [...lines], fit } };
+}
 
 /** The lettering effects of authored text, with their keys always in the same order. */
 function normalizeEffects(input: Partial<CoverTextElement>): Partial<CoverTextElement> {
@@ -204,8 +220,8 @@ function normalizeElement(input: unknown, index: number, authored: boolean): Cov
       lineHeight: clamp(candidate.lineHeight, 0.8, 3, 1.2), letterSpacing: clamp(candidate.letterSpacing, -2, 20, 0),
       ...(candidate.uppercase === true ? { uppercase: true } : {}),
       ...(candidate.verticalAlign === "middle" || candidate.verticalAlign === "bottom" ? { verticalAlign: candidate.verticalAlign } : {}),
-      ...(candidate.shadow === true ? { shadow: true } : {}),
-      ...(authored ? normalizeEffects(candidate) : {}),
+      ...(candidate.shadow === true || (authored && candidate.shadow === "edge") ? { shadow: candidate.shadow } : {}),
+      ...(authored ? { ...normalizeEffects(candidate), ...normalizeKeptLines(candidate.keptLines) } : {}),
     };
   }
   if (candidate.type === "image") {
@@ -315,6 +331,7 @@ export function normalizeCoverComposition(input: unknown): CoverComposition | un
     ...(authored && candidate.generated === true ? { generated: true, ...normalizeBrandNote(candidate.brand) } : {}),
     ...(authored ? normalizeOrigin(candidate.madeFrom) : {}),
     ...(authored && typeof candidate.titled === "string" ? { titled: candidate.titled.slice(0, 200) } : {}),
+    ...(authored && candidate.pageBorder === false ? { pageBorder: false } : {}),
     background: {
       color: typeof background.color === "string" && HEX.test(background.color) ? background.color.toUpperCase() : "#FFFFFF",
       ...(typeof background.assetId === "string" && background.assetId ? { assetId: background.assetId } : {}),
@@ -433,7 +450,7 @@ export function coverDetailElements(policy: Policy, style: CoverDetailsStyle): C
     align: style.align,
     lineHeight: style.lineHeight,
     letterSpacing: 0,
-    ...(style.shadow ? { shadow: true } : {}),
+    ...(style.shadow ? { shadow: style.shadow } : {}),
   }));
 }
 
@@ -488,7 +505,7 @@ function nameInPlaceOf(logo: CoverElement, composition: CoverComposition): Cover
   // Saved with the cover: the artwork may be dark here and light under the detail lines.
   const look = note
     ? { color: note.name.color, ...(note.name.shadow ? { shadow: true } : {}), ...(note.name.band ? { highlight: { color: note.name.band, padding: 1, radius: 0.6 } } : {}) }
-    : { color: like?.color ?? "#1D2822", ...(like?.shadow ? { shadow: true } : {}), ...(like?.highlight ? { highlight: { ...like.highlight } } : {}) };
+    : { color: like?.color ?? "#1D2822", ...(like?.shadow ? { shadow: like.shadow } : {}), ...(like?.highlight ? { highlight: { ...like.highlight } } : {}) };
   // A logo box is often too narrow for a name, so it widens within the page margins.
   const margin = Math.max(0, Math.min(15, align === "left" ? logo.x : COVER_WIDTH_MM - logo.x - logo.width));
   const room = align === "center" ? Math.min(centre, COVER_WIDTH_MM - centre) * 2 - margin * 2 : align === "left" ? COVER_WIDTH_MM - margin - logo.x : logo.x + logo.width - margin;

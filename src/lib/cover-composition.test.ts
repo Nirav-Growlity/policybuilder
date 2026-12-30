@@ -359,8 +359,7 @@ test("the date and revision stay clear of a title that breaks into more lines th
       assert.ok(date.y >= bottom + 2.99 && date.y <= bottom + 6, `${label}: ${date.y} under ${bottom}`);
       assert.deepEqual([title.x, title.width, title.height], [24, 126, 64], "the title itself prints as before");
       const opened = toAuthoredCover(example, composition), edited = byId(opened, "ai-cover-policyTitle") as CoverTextElement;
-      const joined = count === 3 ? [lines[0], `${lines[1]} ${lines[2]}`] : lines;
-      assert.deepEqual(resolveCoverTextLayout(coverTextValue(example, edited), edited, opened).lines, joined, `${label}: opened in the editor`);
+      assert.deepEqual(resolveCoverTextLayout(coverTextValue(example, edited), edited, opened).lines, lines, `${label}: opened in the editor`);
       // Word's lines are taller, so there the two lines go down with the title.
       const word = (await (await JSZip.loadAsync(await generateDocx(example))).file("word/document.xml")!.async("string"));
       const top = Number(word.match(/id="cover-text-cover-effective-date"[^>]*margin-top:([\d.]+)pt/)?.[1]) * 25.4 / 72;
@@ -424,7 +423,7 @@ test("converting an older cover keeps what prints and hides the layers it droppe
     const now = resolveCoverTextLayout(coverTextValue(policy, converted), converted, result);
     assert.deepEqual(now.lines, was.lines);
     assert.ok(Math.abs(now.presentation.fontSize - was.presentation.fontSize) <= 0.01);
-    assert.equal(now.presentation.textShadow, was.presentation.textShadow);
+    assert.deepEqual([was.presentation.edge, now.presentation.edge, now.presentation.textShadow], [true, true, undefined], "the thin edge it prints with, not the soft shadow");
   }
   assert.deepEqual(toAuthoredCover(policy, result), result);
 });

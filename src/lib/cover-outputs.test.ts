@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import JSZip from "jszip";
 import { getDocument, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
 import sharp from "sharp";
 import { savedAICover } from "../scripts/saved-ai-cover";
-import { COVER_FONT_FAMILIES, coverTextValue, normalizeCoverComposition } from "./cover-composition";
+import { CoverLayers } from "../components/policy/cover-layers";
+import { toAuthoredCover } from "./authored-cover";
+import { COVER_FONT_FAMILIES, coverTextValue, getCoverTextPresentation, normalizeCoverComposition } from "./cover-composition";
 import { COVER_FONT_GAPS } from "./cover-letter-metrics";
 import { renderCoverLayers } from "./cover-raster";
 import { coverFallbackFont, coverFontFamilies, coverFontRuns, coverHighlightBands, coverLetterMetrics, coverTextLines, createCoverCompositionSvg, measureCoverTextMm, resolveCoverTextLayout } from "./cover-renderer";
@@ -190,4 +194,35 @@ test("covers that are not authored come out exactly as before", async () => {
   assert.deepEqual({ svg: sha(svg), typst: sha(typst), word: sha(word) }, { svg: "331833099d38", typst: "6622fc618bf0", word: "94f0b49347bd" });
   assert.doesNotMatch(typst, /lettering|under"|fallback/);
   assert.doesNotMatch(word, /w14:(?:glow|shadow|ligatures)|<w:kern/);
+});
+
+test("an opened AI cover draws the thin edge it printed before, in every output", async () => {
+  const saved: Policy = { ...sample, coverComposition: undefined, activeCoverVariant: "ai", aiCoverComposition: savedAICover("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL3zgAAAABJRU5ErkJggg==") };
+  const opened: Policy = { ...saved, aiCoverComposition: toAuthoredCover(saved, saved.aiCoverComposition) };
+  const texts = async (policy: Policy) => {
+    const { model } = await preparePolicyTypstRender(policy);
+    assert.ok(model.cover.kind === "composition");
+    return model.cover.runs.flatMap((run) => run.texts);
+  };
+  for (const policy of [saved, opened]) {
+    const layers = await texts(policy);
+    assert.ok(layers.length >= 4 && layers.every((text) => text.outline && !text.under?.shadow.length));
+    const boxes = wordBoxes((await wordXml(policy)).xml);
+    assert.ok(boxes.length >= 4 && boxes.every((box) => box.includes('<w:shadow w:val="true"/>') && !box.includes("w14:glow")));
+  }
+  const svg = createCoverCompositionSvg(opened, opened.aiCoverComposition!);
+  assert.match(svg, /stroke:rgba\(0,0,0,\.45\);stroke-width:0\.35;paint-order:stroke fill/);
+  assert.doesNotMatch(svg, /feGaussianBlur/);
+  const canvas = renderToStaticMarkup(createElement(CoverLayers, { composition: opened.aiCoverComposition!, policy: opened, assetScope: null }));
+  assert.match(canvas, /-webkit-text-stroke:[^;"]+rgba\(0,0,0,\.45\);paint-order:stroke fill/);
+  assert.doesNotMatch(canvas, /text-shadow/);
+});
+
+test("the thin edge gives way to an outline, an offset shadow and letters that are not solid", () => {
+  const edge = (element: object) => getCoverTextPresentation(layer({ shadow: "edge", ...element }), { sourceTemplateId: "custom", authored: true });
+  assert.deepEqual([edge({}).edge, edge({}).textShadow], [true, undefined]);
+  assert.equal(edge({ highlight: HIGHLIGHT }).edge, true);
+  for (const effect of [{ outline: OUTLINE }, { offsetShadow: OFFSET }, { gradient: GRADIENT }, { outline: OUTLINE, hollow: true }]) assert.equal(edge(effect).edge, false, JSON.stringify(effect));
+  const soft = getCoverTextPresentation(layer({ shadow: true }), { sourceTemplateId: "custom", authored: true });
+  assert.ok(!soft.edge && soft.textShadow, "the soft shadow is as it was");
 });

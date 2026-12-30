@@ -1,6 +1,7 @@
-import { COVER_HEIGHT_MM, COVER_WIDTH_MM, STANDARD_COVER_DETAILS, coverDetailElements, coverTextValue, getCoverBindingValue, normalizeCoverComposition, withCompanyBrand } from "./cover-composition";
+import { COVER_HEIGHT_MM, COVER_WIDTH_MM, STANDARD_COVER_DETAILS, coverDetailElements, coverTextFit, coverTextValue, getCoverBindingValue, normalizeCoverComposition, withCompanyBrand } from "./cover-composition";
 import { drawnCoverTextRows, measureCoverTextMm, resolveCoverTextLayout } from "./cover-renderer";
 import { buildDocumentRenderModel, getRunningHeaderBrand, projectLegacyCover, standardCoverInsetMm } from "./document-render-model";
+import { coverTitleWidthMm } from "./cover-title-width";
 import { knownLogoSize } from "./logo-artwork";
 import { withTitleInPlace } from "./stored-cover-title";
 import type { CoverComposition, CoverElement, CoverTextElement, Policy } from "./types";
@@ -14,7 +15,8 @@ const GENERATED_METADATA_ID = /^(?:ai-)?cover-(?:metadata|document-?number|effec
 /**
  * The one conversion to an authored cover, which prints exactly what it holds.
  * - no composition: the standard cover, laid out as absolute layers
- * - an AI or older cover: what it prints today, with layers it dropped kept as hidden ones
+ * - an AI or older cover: what it prints today, with layers it dropped kept as hidden ones,
+ *   the thin edge behind AI lettering, and no page border, which its picture has always hidden
  * - an authored cover: itself, normalised; one that is still as generated gets the current brand,
  *   and a title made for other words gets the size that fits these
  */
@@ -46,7 +48,8 @@ export function toAuthoredCover(policy: Policy, composition?: CoverComposition):
 
   return authored({
     ...projected,
-    elements: [...printed, ...hidden].map((element) => isAI && element.type === "text" ? { ...element, shadow: true } : element),
+    pageBorder: false,
+    elements: [...printed, ...hidden].map((element) => isAI && element.type === "text" ? { ...element, shadow: "edge" } : element),
   });
 }
 
@@ -60,18 +63,27 @@ function authoredText(policy: Policy, element: CoverTextElement, source: CoverCo
   const fontSize = layout.presentation.fontSize < element.fontSize ? Math.floor(layout.presentation.fontSize * 100) / 100 : element.fontSize;
   // The projection can push a tall title box off the page, where an authored layer may not have its centre.
   const height = element.rotation ? element.height : Math.min(element.height, Math.max(layout.contentHeightMm, (COVER_HEIGHT_MM - element.y) * 2));
-  return withLines(policy, { ...element, fontSize, height }, drawnCoverTextRows(element, layout).lines);
+  const { bold, fontSize: size, letterSpacing } = layout.presentation;
+  const { lines } = drawnCoverTextRows(element, layout, printedWidth({ ...element, bold, fontSize: size, letterSpacing }));
+  return withPrintedLines(policy, { ...element, fontSize, height }, lines);
 }
 
-/**
- * Where measuring the font would move a line break, the box gets the width that
- * keeps it. No width gives two short lines in a row, such as "Rights" above
- * "Policy", so those join.
- */
+/** How wide the PDF draws a text of this element. Titles are kerned there, which can fit one in a line that is too narrow by the letters alone. */
+const printedWidth = (element: CoverTextElement) => (text: string) =>
+  coverTitleWidthMm(text, element, element.fontSize) ?? measureCoverTextMm(text, element, element.fontSize, element.letterSpacing);
+
+/** The element breaking where it prints. No width gives two short lines in a row, such as "Rights" above "Policy", so those are written down. */
+function withPrintedLines(policy: Policy, element: CoverTextElement, lines: string[]): CoverTextElement {
+  const opened = withLines(policy, element, lines);
+  return hasLines(policy, opened, lines) ? opened : { ...opened, keptLines: { lines, fit: coverTextFit(coverTextValue(policy, opened), opened) } };
+}
+
+const hasLines = (policy: Policy, element: CoverTextElement, lines: string[]) =>
+  resolveCoverTextLayout(coverTextValue(policy, element), element, { sourceTemplateId: "", authored: true }).lines.join("\n") === lines.join("\n");
+
+/** Where measuring the font would move a line break, the box gets the width that keeps it, if there is one. */
 function withLines(policy: Policy, element: CoverTextElement, lines: string[]): CoverTextElement {
-  const value = coverTextValue(policy, element);
-  const breaks = (candidate: CoverTextElement) => resolveCoverTextLayout(value, candidate, { sourceTemplateId: "", authored: true }).lines.join("\n") === lines.join("\n");
-  if (breaks(element)) return element;
+  if (hasLines(policy, element, lines)) return element;
   const longest = Math.max(...lines.map((line) => measureCoverTextMm(line, element, element.fontSize, element.letterSpacing)));
   const width = Math.min(COVER_WIDTH_MM, Math.ceil(longest * 100 + 1) / 100);
   const shift = (element.width - width) * (element.align === "right" ? 1 : element.align === "center" ? 0.5 : 0);
@@ -79,16 +91,18 @@ function withLines(policy: Policy, element: CoverTextElement, lines: string[]): 
   const swing = (element.width - width) / 2 - shift;
   const angle = element.rotation * Math.PI / 180;
   const resized = { ...element, width, x: round(element.x + shift + swing * (1 - Math.cos(angle))), y: round(element.y - swing * Math.sin(angle)) };
-  return breaks(resized) ? resized : element;
+  return hasLines(policy, resized, lines) ? resized : element;
 }
 
 /** The lines of a heading under `text-wrap: balance`: no more lines than needed, evened out. */
 function balancedLines(policy: Policy, element: CoverTextElement): string[] {
   const value = coverTextValue(policy, element);
-  const linesAt = (width: number) => resolveCoverTextLayout(value, { ...element, width }, { sourceTemplateId: "", authored: true }).lines;
+  const layout = resolveCoverTextLayout(value, element, { sourceTemplateId: "", authored: true });
+  const widthOf = printedWidth(element);
+  const linesAt = (width: number) => drawnCoverTextRows({ ...element, width }, { ...layout, lines: [value] }, widthOf).lines;
   const lines = linesAt(element.width);
   // Narrower than its longest word, the box would split that word without adding a line.
-  let low = Math.max(...value.split(/\s+/).map((word) => measureCoverTextMm(word, element, element.fontSize, element.letterSpacing))) + 0.01;
+  let low = Math.max(...value.split(/\s+/).map(widthOf)) + 0.01;
   if (lines.length < 2 || low >= element.width) return lines;
   let high = element.width;
   if (linesAt(low).length === lines.length) return linesAt(low);
@@ -129,7 +143,7 @@ function standardCover(policy: Policy): CoverComposition {
   y += brandHeight + 42 * PX;
 
   let title: CoverTextElement = { ...text, id: "cover-policy-title", type: "text", x: inset, y, width, height: 1, zIndex: 2, content: { kind: "binding", binding: "policyTitle" }, fontFamily: typography.headingFontFamily || typography.fontFamily, fontSize: Math.min(96, round(typography.headingSize * 2.65)), color: theme.colors.primary, bold: true, lineHeight: 1.04 };
-  title = withLines(policy, title, balancedLines(policy, title));
+  title = withPrintedLines(policy, title, balancedLines(policy, title));
   title.height = round(resolveCoverTextLayout(coverTextValue(policy, title), title, { sourceTemplateId: theme.id, authored: true }).contentHeightMm);
   elements.push(title);
   y += title.height + STANDARD_COVER_DETAILS.marginTopPx * PX;

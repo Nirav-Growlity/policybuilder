@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import JSZip from "jszip";
 import sharp from "sharp";
+import { savedAICover } from "../../scripts/saved-ai-cover";
+import { toAuthoredCover } from "../authored-cover";
 import { documentHex, DOCUMENT_THEMES, getPolicyDocumentTheme } from "../document-themes";
 import { pageFooterDistanceMm } from "../page-geometry";
 import { templatePreviewPolicy } from "../sample-policies";
@@ -898,4 +900,23 @@ test("importing an exported policy does not read its contents page as sections",
   const policy = contentsPolicy();
   const { reference } = await parseDocxWithImages(await generateDocx(policy), { fileName: "policy.docx", policyType: "environmental" });
   assert.equal(reference.sections.filter((section) => /Preface/.test(section.title)).length, 1);
+});
+
+test("an older cover keeps its text effects and page border in Word after it is opened", async () => {
+  const policy = templatePreviewPolicy("standard-pack", "ethics");
+  policy.templateBrandOverrides = { schemaVersion: 1, pageBorder: { enabled: true, widthPt: 2, insetMm: 10, scope: "all" } };
+  const ai = savedAICover(`data:image/svg+xml;base64,${svg.toString("base64")}`);
+  const own = { ...ai, sourceTemplateId: "standard-pack" };
+  const read = async (change: Partial<Policy>) => {
+    const zip = await JSZip.loadAsync(await generateDocx({ ...policy, coverComposition: undefined, aiCoverComposition: undefined, ...change }));
+    const xml = await zip.file("word/document.xml")!.async("string");
+    const boxes = [...xml.matchAll(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g)].map(([box]) => box);
+    return { boxes: boxes.length, shadows: boxes.filter((box) => box.includes('<w:shadow w:val="true"/>')).length, effects: boxes.filter((box) => /w14:(?:glow|shadow)/.test(box)).length, borders: xml.match(/<w:pgBorders[\s\S]*?<\/w:pgBorders>/g) };
+  };
+  const savedAI = await read({ activeCoverVariant: "ai", aiCoverComposition: ai });
+  assert.ok(savedAI.boxes >= 4 && savedAI.shadows === savedAI.boxes && savedAI.borders?.length);
+  assert.deepEqual(await read({ activeCoverVariant: "ai", aiCoverComposition: toAuthoredCover(policy, ai) }), savedAI);
+  const savedOwn = await read({ activeCoverVariant: "manual", coverComposition: own });
+  assert.deepEqual([savedOwn.shadows, savedOwn.effects, savedOwn.borders], [0, 0, savedAI.borders]);
+  assert.deepEqual(await read({ activeCoverVariant: "manual", coverComposition: toAuthoredCover(policy, own) }), savedOwn);
 });

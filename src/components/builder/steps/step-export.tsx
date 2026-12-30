@@ -7,12 +7,11 @@ import { useBuilder } from "@/lib/store";
 import { PdfPolicyPreview } from "@/components/policy/pdf-policy-preview";
 import { CoverEditor } from "@/components/builder/cover-editor";
 import { valuesPatch } from "@/components/builder/cover-editor/policy-values";
-import { arrivingAICover, mayGenerateCoverAutomatically } from "@/components/builder/cover-editor-state";
+import { mayGenerateCoverAutomatically } from "@/components/builder/cover-editor-state";
 import { AICoverGenerationLoader } from "@/components/builder/ai-cover-generation-loader";
 import type { Policy } from "@/lib/types";
 import { getPolicyProfile } from "@/lib/constants";
-import { generateAutomaticAICover, showCoverGeneration } from "@/components/builder/ai-cover-workflow";
-import { saveAICoverToLibrary } from "@/lib/ai-cover-library";
+import { generateAutomaticAICover, keepAICoverInLibrary, showCoverGeneration } from "@/components/builder/ai-cover-workflow";
 import { policyCraftScopeKey, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
 
 export function StepExport({ onCoverEditingChange }: { onCoverEditingChange?: (editing: boolean) => void }) {
@@ -29,12 +28,12 @@ export function StepExport({ onCoverEditingChange }: { onCoverEditingChange?: (e
     setAICoverError("");
     try {
       const scopeKey = policyCraftScopeKey(scope);
-      const composition = await generateAutomaticAICover(policy, (cover) => updatePolicy(() => arrivingAICover(useBuilder.getState(), cover)), scope);
+      const composition = await generateAutomaticAICover();
       setAICoverState("ready");
       setJustMade(true);
       try {
         if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== scopeKey) throw new Error("The workspace changed before the cover could be saved. Please retry.");
-        await saveAICoverToLibrary(composition, policy.policyType, undefined, scope);
+        await keepAICoverInLibrary(composition, policy.policyType, scope);
         if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== scopeKey) throw new Error("The workspace changed while the cover was being saved. Please retry.");
       } catch (cause) {
         setAICoverError(cause instanceof Error ? `AI cover is ready, but it could not be saved to the library: ${cause.message}` : "AI cover is ready, but it could not be saved to the library.");
@@ -45,7 +44,7 @@ export function StepExport({ onCoverEditingChange }: { onCoverEditingChange?: (e
     } finally {
       endGeneration();
     }
-  }, [policy, scope, updatePolicy]);
+  }, [policy.policyType, scope]);
 
   React.useEffect(() => {
     if (!wantsAICover || aiCoverGenerationStarted.current) return;

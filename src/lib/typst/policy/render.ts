@@ -68,6 +68,15 @@ export function mapHyphenGlyphs(pdf: Buffer): Buffer {
 const underCache = new Map<string, Buffer>();
 const POINTS_PER_MM = 72 / 25.4;
 
+/** The letters of one text as SVG shapes, without the page they are on. */
+function castLetters(typst: NodeCompiler, model: PolicyTypstModel, cast: TypstCoverText, assets: ManualAsset[]): { glyphs: string; letters: string } {
+  const cover = { kind: "composition" as const, border: false, runs: [{ image: null, texts: [cast], outline: null }] };
+  const svg = typst.plainSvg(compileTypstDocument(typst, getTemplate(), { ...model, cover, outlinePass: true }, assets, workspace));
+  // Without the <svg> tag and the white page.
+  const glyphs = /<defs[\s\S]*<\/defs>/.exec(svg)?.[0] ?? "";
+  return { glyphs, letters: svg.replace(glyphs, "").replace(/^[\s\S]*?<svg[^>]*>/, "").replace(/<\/svg>\s*$/, "").replace(/<path class="typst-shape" fill="#ffffff"[^>]*\/>/, "") };
+}
+
 /**
  * The highlight bands and shadow of one text, as an SVG placed right under its
  * letters. The letters in it come from the template's `outlinePass` as paths,
@@ -85,21 +94,19 @@ function coverUnderPicture(typst: NodeCompiler, model: PolicyTypstModel, layer: 
     if (shadow.length || faded) {
       const stroke = layer.lettering?.stroke;
       const cast: TypstCoverText = {
-        ...layer, x: 0, y: 0, rotation: 0, opacity: 1, color: "#000000", under: undefined,
+        ...layer, x: 0, y: 0, rotation: 0, opacity: 1, color: "#000000", under: undefined, outline: false,
         lettering: stroke ? { gradient: null, stroke: { ...stroke, color: "#000000" }, hollow: layer.lettering!.hollow } : undefined,
       };
-      const cover = { kind: "composition" as const, runs: [{ image: null, texts: [cast], outline: null }] };
-      const svg = typst.plainSvg(compileTypstDocument(typst, getTemplate(), { ...model, cover, outlinePass: true }, assets, workspace));
-      // Without the <svg> tag and the white page.
-      glyphs = /<defs[\s\S]*<\/defs>/.exec(svg)?.[0] ?? "";
-      letters = svg.replace(glyphs, "").replace(/^[\s\S]*?<svg[^>]*>/, "").replace(/<\/svg>\s*$/, "").replace(/<path class="typst-shape" fill="#ffffff"[^>]*\/>/, "");
+      ({ glyphs, letters } = castLetters(typst, model, cast, assets));
     }
+    // Over a band the edge has to come with it: the run's own edges lie under the bands.
+    const edge = layer.outline ? castLetters(typst, model, { ...layer, x: 0, y: 0, rotation: 0, under: undefined }, assets) : null;
     const box = `x="${area.x}" y="${area.y}" width="${area.width}" height="${area.height}"`;
     const drawn = (color: string) => `<g transform="scale(${1 / POINTS_PER_MM})">${color === "#000000" ? letters : letters.replaceAll("#000000", color)}</g>`;
     const shadows = shadow.map(({ x, y, blur, color, opacity }, index) => `${blur ? `<filter id="blur-${index}" filterUnits="userSpaceOnUse" ${box}><feGaussianBlur stdDeviation="${blur / 2}"/></filter>` : ""}<g transform="translate(${x} ${y})" opacity="${opacity}"${blur ? ` filter="url(#blur-${index})"` : ""}>${drawn(color)}</g>`).join("");
     const plates = bands.map((band) => `<rect x="${band.x}" y="${band.y}" width="${band.width}" height="${band.height}" rx="${band.radius}" fill="${highlight}"/>`).join("");
     const mask = faded ? `<mask id="letters" maskUnits="userSpaceOnUse" ${box}><rect ${box} fill="#ffffff"/>${drawn("#000000")}</mask>` : "";
-    picture = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${area.width * POINTS_PER_MM}" height="${area.height * POINTS_PER_MM}" viewBox="${area.x} ${area.y} ${area.width} ${area.height}">${glyphs}${mask}<g opacity="${layer.opacity}"${faded ? ` mask="url(#letters)"` : ""}>${plates}${shadows}</g></svg>`);
+    picture = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="${area.width * POINTS_PER_MM}" height="${area.height * POINTS_PER_MM}" viewBox="${area.x} ${area.y} ${area.width} ${area.height}">${glyphs}${edge?.glyphs ?? ""}${mask}<g opacity="${layer.opacity}"${faded ? ` mask="url(#letters)"` : ""}>${plates}${shadows}${edge ? `<g transform="scale(${1 / POINTS_PER_MM})">${edge.letters}</g>` : ""}</g></svg>`);
     underCache.set(key, picture);
     while (underCache.size > 40) underCache.delete(underCache.keys().next().value!);
   }
@@ -112,16 +119,16 @@ const outlineCache = new Map<string, { svg: Buffer; widthPt: number; heightPt: n
 /**
  * The text outlines of one run of cover layers, laid out by the template's
  * `outlinePass` and exported as SVG, where glyphs are paths. Placed under the
- * text they stand in for the cover's text shadow without adding a second copy
- * of the text to the PDF.
+ * text they give it its thin edge without adding a second copy of the text to
+ * the PDF.
  */
 function coverOutline(typst: NodeCompiler, model: PolicyTypstModel, run: TypstCoverRun, index: number, assets: ManualAsset[]): TypstCoverRun["outline"] {
-  const outlined = run.texts.filter((layer) => layer.outline);
+  const outlined = run.texts.filter((layer) => layer.outline && !layer.under);
   if (!outlined.length) return null;
   const key = JSON.stringify([outlined, model.fonts]);
   let outline = outlineCache.get(key);
   if (!outline) {
-    const cover = { kind: "composition" as const, runs: [{ ...run, texts: outlined }] };
+    const cover = { kind: "composition" as const, border: false, runs: [{ ...run, texts: outlined }] };
     const svg = typst.plainSvg(compileTypstDocument(typst, getTemplate(), { ...model, cover, outlinePass: true }, assets, workspace));
     // The SVG viewBox is the page size in points.
     const [widthPt, heightPt] = (/viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(svg) ?? []).slice(1).map(Number);

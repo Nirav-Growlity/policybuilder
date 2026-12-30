@@ -124,3 +124,10 @@ export async function trimLogoImage(image: HTMLImageElement | null, source: stri
   if (/[?&]thumb=/.test(source)) return;
   await image.decode().then(() => rememberLogoSize(source, { width: image.naturalWidth, height: image.naturalHeight }), () => undefined);
 }
+
+/** Reads the size of a logo that has not been on screen, for `knownLogoSize`. One that does not load stays unknown. */
+export async function measureLogo(source: string): Promise<void> {
+  const image = new Image();
+  image.src = source;
+  await trimLogoImage(image, source);
+}

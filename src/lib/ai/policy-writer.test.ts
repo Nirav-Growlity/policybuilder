@@ -5,8 +5,9 @@ import { initialPolicy, makeSamplePolicy, useBuilder } from "../store";
 import { calculatePolicyProgress } from "../policycraft-progress";
 import type { Policy } from "../types";
 import { hasDefaultRoles, hasWrittenContent, policySectionItems, sectionRequest, sectionsWithoutArea, writtenSection } from "./policy-sections";
+import { AIRequestError } from "./client";
 import {
-  FATAL_FAILURES, blockPolicyWriting, claimPolicySection, resetPolicyWriter, sectionsToWrite, stopPolicySection, stopPolicyWriting,
+  FATAL_FAILURES, blockPolicyWriting, claimPolicySection, resetPolicyWriter, retryPolicyCover, sectionsToWrite, stopPolicySection, stopPolicyWriting,
   takeWriteWhenOpened, usePolicyWriter, writePolicySections, writeWhenOpened,
 } from "./policy-writer";
 import type { AIContext } from "./prompts";
@@ -305,6 +306,198 @@ test("no late answer lands in another policy", async () => {
   assert.ok(late.every((entry) => entry.aborted));
   assert.equal(hasWrittenContent(policy()), false);
   assert.deepEqual(statuses(), {});
+});
+
+/** Stands in for the builder's way of making covers. `asked` holds the policy each paid request would have sent. */
+function fakeCover() {
+  const cover = {
+    asked: [] as Policy[],
+    done: () => {},
+    fail: (() => {}) as (error: Error) => void,
+    wanted: () => { const { policy: now, coverEditorOpened } = useBuilder.getState(); return !now.coverChosen && !now.aiCoverComposition && !coverEditorOpened; },
+    make: async (turn: Promise<void>) => {
+      await turn;
+      cover.asked.push(policy());
+      await new Promise<void>((resolve, reject) => { cover.done = resolve; cover.fail = reject; });
+    },
+  };
+  return cover;
+}
+const coverStatus = () => usePolicyWriter.getState().cover;
+
+test("the cover of a new policy starts once declaration and scope are there, and is no section", async () => {
+  const cover = fakeCover();
+  writePolicySections(notify, { cover });
+  await settle();
+  assert.equal(coverStatus(), "queued");
+  call("declaration").answer();
+  await settle();
+  assert.equal(cover.asked.length, 0, "the scope is still being written");
+  call("scope").fail(502);
+  await settle();
+  assert.equal(cover.asked.length, 0, "the automatic retry of the scope comes first");
+  call("scope").answer();
+  await settle();
+  assert.equal(coverStatus(), "writing");
+  assert.equal(cover.asked.length, 1);
+  assert.deepEqual([cover.asked[0].declaration.declaration, cover.asked[0].declaration.scope], ["AI declaration.", "AI scope."]);
+  assert.ok(!("ai-cover" in statuses()));
+  await answerAll((entry) => { if (entry.id !== "declaration" && entry.id !== "scope") entry.answer(); });
+  assert.equal(sectionsToWrite(policy(), usePolicyWriter.getState()).length, 0);
+  assert.equal(coverStatus(), "writing", "the sections do not wait for it");
+  cover.done();
+  await settle();
+  assert.equal(coverStatus(), null);
+  assert.equal(cover.asked.length, 1);
+});
+
+test("the cover does not wait for a declaration or scope that failed, was typed or is switched off", async () => {
+  const cover = fakeCover();
+  edit({ sections: policy().sections!.map((section) => section.kind === "scope" ? { ...section, enabled: false } : section) });
+  writePolicySections(notify, { cover });
+  await settle();
+  assert.equal(cover.asked.length, 0);
+  edit({ declaration: { ...policy().declaration, declaration: "Mine." } });
+  await settle();
+  assert.equal(cover.asked[0].declaration.declaration, "Mine.");
+  resetPolicyWriter();
+
+  const second = fakeCover();
+  edit({ declaration: { preface: "", declaration: "", scope: "S" } });
+  writePolicySections(notify, { cover: second });
+  await settle();
+  call("declaration").fail(502);
+  await settle();
+  call("declaration").fail(502);
+  await settle();
+  assert.equal(statuses().declaration, "failed");
+  assert.equal(second.asked.length, 1);
+});
+
+test("only a run that is told to makes a cover", async () => {
+  writePolicySections(notify);
+  assert.equal(coverStatus(), null);
+  await answerAll();
+  assert.equal(coverStatus(), null);
+  // A policy whose text was loaded from a document has nothing to write, but still gets one.
+  const cover = fakeCover();
+  writePolicySections(notify, { cover });
+  await settle();
+  assert.equal(cover.asked.length, 1);
+});
+
+test("Stop, leaving and a save conflict before its turn pay for no cover", async () => {
+  for (const end of [stopPolicyWriting, resetPolicyWriter, () => blockPolicyWriting("Reload first.")]) {
+    const cover = fakeCover();
+    writePolicySections(notify, { cover });
+    await settle();
+    end();
+    await settle();
+    assert.equal(cover.asked.length, 0);
+    assert.equal(coverStatus(), end === resetPolicyWriter ? null : "idle");
+    blockPolicyWriting(null);
+    if (end === stopPolicyWriting) {
+      writePolicySections(notify, { ids: ["monitoring"] });
+      await answerAll();
+      assert.equal(cover.asked.length, 0, "writing on does not start it");
+      retryPolicyCover(notify);
+      retryPolicyCover(notify);
+      await settle();
+      assert.equal(cover.asked.length, 1, "its own button does, once");
+    }
+    resetPolicyWriter();
+  }
+});
+
+test("Stop while the cover is being made lets it finish", async () => {
+  const cover = fakeCover();
+  edit({ declaration: { preface: "", declaration: "D", scope: "S" } });
+  writePolicySections(notify, { cover });
+  await settle();
+  assert.equal(coverStatus(), "writing");
+  stopPolicyWriting();
+  assert.equal(coverStatus(), "finishing");
+  retryPolicyCover(notify);
+  await settle();
+  assert.equal(cover.asked.length, 1);
+  cover.done();
+  await settle();
+  assert.equal(coverStatus(), null);
+});
+
+test("calling off a cover that joined one already being made leaves no rejection behind", async () => {
+  const unhandled: unknown[] = [];
+  const listen = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", listen);
+  try {
+    for (const end of [stopPolicyWriting, resetPolicyWriter]) {
+      // Review & export makes one, so nobody waits for the turn.
+      writePolicySections(notify, { cover: { wanted: () => true, make: () => new Promise(() => {}) } });
+      await settle();
+      assert.equal(coverStatus(), "queued");
+      end();
+      await settle();
+      resetPolicyWriter();
+    }
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", listen);
+  }
+});
+
+test("a cover the user chose, or the opened cover editor, takes the cover out before its turn", async () => {
+  for (const choose of [() => edit({ coverChosen: true }), () => useBuilder.setState({ coverEditorOpened: true })]) {
+    const cover = fakeCover();
+    writePolicySections(notify, { cover });
+    await settle();
+    choose();
+    await settle();
+    assert.equal(coverStatus(), null);
+    await answerAll();
+    assert.equal(cover.asked.length, 0);
+    resetPolicyWriter();
+    useBuilder.setState({ coverEditorOpened: false });
+    useBuilder.getState().setPolicy({ ...initialPolicy("environmental"), focusAreas: AREAS, focusAreaSelection: undefined });
+  }
+});
+
+test("a failed cover stays out of the way, and a missing key is said once", async () => {
+  const cover = fakeCover();
+  edit({ declaration: { preface: "", declaration: "D", scope: "S" } });
+  writePolicySections(notify, { cover });
+  await settle();
+  cover.fail(new Error("No artwork."));
+  await settle();
+  assert.equal(coverStatus(), "failed");
+  assert.deepEqual(notes, [], "the list says it");
+  await answerAll();
+  assert.equal(sectionsToWrite(policy(), usePolicyWriter.getState()).length, 0, "the sections go on");
+  assert.equal(cover.asked.length, 1, "no second try by itself");
+  retryPolicyCover(notify);
+  await settle();
+  cover.fail(new AIRequestError("No key.", 503));
+  await settle();
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /^AI covers are not available yet/);
+});
+
+test("when the AI stopped for everything, the cover adds no message of its own", async () => {
+  const cover = fakeCover();
+  writePolicySections(notify, { cover });
+  await answerAll((entry) => entry.fail(503));
+  assert.equal(cover.asked.length, 1, "there can still be a key for pictures");
+  cover.fail(new AIRequestError("No key.", 503));
+  await settle();
+  assert.equal(coverStatus(), "failed");
+  assert.deepEqual(notes, [FATAL_FAILURES[503]]);
+  resetPolicyWriter();
+  notes = [];
+  const offline = fakeCover();
+  writePolicySections(notify, { cover: offline });
+  await answerAll((entry) => entry.disconnect());
+  assert.equal(offline.asked.length, 0);
+  assert.equal(coverStatus(), "failed");
+  assert.deepEqual(notes, [FATAL_FAILURES[0]]);
 });
 
 test("the request for a new draft to be written is used once and only for that draft", () => {

@@ -87,3 +87,11 @@ test("a new size for the title settles pushed text once, however often the value
   assert.ok(reads(DATE) && reads(REVISION));
   assert.equal(steps(), 1);
 });
+
+test("the thin edge of older AI covers stays on pushed text that only needs another color", () => {
+  const { editor, cover, reads, title } = open(() => ({ shadow: "edge" }));
+  editor.commitText([title.id], (element) => ({ ...element, content: { kind: "literal", text: LONG } }));
+  assert.ok(reads(DATE) && reads(REVISION));
+  assert.notEqual(text(cover(), DATE).color, "#17241D");
+  assert.deepEqual([text(cover(), DATE).shadow, text(cover(), REVISION).shadow], ["edge", "edge"]);
+});

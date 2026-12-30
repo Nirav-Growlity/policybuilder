@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { NodeCompiler } from "@myriaddreamin/typst-ts-node-compiler";
-import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { getDocument, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { savedAICover } from "../../../scripts/saved-ai-cover";
 import { toAuthoredCover } from "../../authored-cover";
 import { getCoverBindingValue } from "../../cover-composition";
 import { applyCoverTextStyle } from "../../cover-text-styles";
 import { getDocumentThemePatch } from "../../document-themes";
 import { makeSamplePolicy } from "../../store";
+import type { CoverTextElement, Policy } from "../../types";
 import { mapHyphenGlyphs, queryPolicyTypstPages, renderPolicyTypstPdf } from "./render";
 import { buildDocumentRenderModel } from "../../document-render-model";
 
@@ -115,4 +117,49 @@ test("fonts added while the server runs are used, not replaced by Typst's own se
   const names = (await renderPolicyTypstPdf(policy)).toString("latin1").match(/\/FontName\s*\/[\w+-]+/g)!.join();
   assert.match(names, /BebasNeue/);
   assert.doesNotMatch(names, /Libertinus/);
+});
+
+test("the PDF prints the page border on covers from the editor and leaves it off covers from before it", async () => {
+  const policy = structuredClone(makeSamplePolicy());
+  Object.assign(policy, getDocumentThemePatch("standard-pack"), { documentTheme: "standard-pack" });
+  policy.templateBrandOverrides = { schemaVersion: 1, pageBorder: { enabled: true, widthPt: 2, insetMm: 10, scope: "all", color: "#FF00AA" } };
+  const strokes = async (change: Partial<Policy>) => {
+    const doc = await getDocument({ data: new Uint8Array(await renderPolicyTypstPdf({ ...policy, coverComposition: undefined, aiCoverComposition: undefined, ...change })), verbosity: 0 }).promise;
+    const borders = [];
+    for (const page of [1, 2]) {
+      const { fnArray, argsArray } = await (await doc.getPage(page)).getOperatorList();
+      // A border drawn before the picture lies hidden under it.
+      const picture = page === 1 ? fnArray.lastIndexOf(OPS.paintImageXObject) : -1;
+      borders.push(fnArray.some((fn, index) => index > picture && fn === OPS.setStrokeRGBColor && /ff00aa|255,0,170/i.test([...argsArray[index]].join())));
+    }
+    await doc.destroy();
+    return borders;
+  };
+  const picture = svgDataUrl('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="28"><rect width="20" height="28" fill="#0F3D33"/></svg>');
+  const ai = savedAICover(picture);
+  const own = { ...ai, sourceTemplateId: "standard-pack" };
+  for (const saved of [{ activeCoverVariant: "ai" as const, aiCoverComposition: ai }, { activeCoverVariant: "manual" as const, coverComposition: own }]) {
+    const opened = saved.activeCoverVariant === "ai" ? { ...saved, aiCoverComposition: toAuthoredCover(policy, ai) } : { ...saved, coverComposition: toAuthoredCover(policy, own) };
+    assert.deepEqual(await strokes(saved), [false, true], "as saved");
+    assert.deepEqual(await strokes(opened), [false, true], "opened");
+  }
+  assert.deepEqual(await strokes({ activeCoverVariant: "manual", coverComposition: toAuthoredCover(policy) }), [true, true], "the standard cover, opened");
+});
+
+test("the thin edge is drawn over a highlight, under the letters", async () => {
+  const policy = structuredClone(makeSamplePolicy());
+  const opened = toAuthoredCover(policy, savedAICover(svgDataUrl('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="28"><rect width="20" height="28" fill="#FFFFFF"/></svg>')));
+  /** Whether letters are drawn as lines somewhere on the cover. */
+  const stroked = async (change: Partial<CoverTextElement>) => {
+    const elements = opened.elements.map((element) => element.type === "text" ? { ...element, ...change } : element);
+    const pdf = await renderPolicyTypstPdf({ ...policy, activeCoverVariant: "ai", aiCoverComposition: { ...opened, elements } });
+    assert.equal((await pageTexts(pdf))[0].split(getCoverBindingValue(policy, "policyTitle")).length - 1, 1, "the title is copied once");
+    const doc = await getDocument({ data: new Uint8Array(pdf), verbosity: 0 }).promise;
+    const { fnArray } = await (await doc.getPage(1)).getOperatorList();
+    await doc.destroy();
+    return fnArray.includes(OPS.setLineWidth);
+  };
+  const highlight = { color: "#F4F2EC", padding: 1, radius: 0.6 };
+  assert.deepEqual([await stroked({}), await stroked({ highlight })], [true, true]);
+  assert.deepEqual([await stroked({ shadow: undefined }), await stroked({ highlight, shadow: undefined })], [false, false]);
 });

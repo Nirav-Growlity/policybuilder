@@ -175,6 +175,8 @@ const SETUP = {
   // `enter: false` leaves the builder as it opens; the group finds its own way to the editor.
   ai: () => ({ policy: noLogo, enter: false, aiCovers: true }),
   aiold: async () => ({ policy: { ...noLogo, aiCoverComposition: await oldAICover(), activeCoverVariant: "ai" }, enter: false }),
+  // With a page border, which older covers print without, and a title whose lines no box width gives.
+  older: async () => ({ policy: { ...noLogo, policyType: "labour-human-rights", aiCoverComposition: await oldAICover(), activeCoverVariant: "ai", templateBrandOverrides: { schemaVersion: 1, pageBorder: { enabled: true, widthPt: 2, insetMm: 10, scope: "all" } } } }),
   aidesign: () => ({ policy: noLogo, enter: false, aiCovers: true }),
   othertitle: async () => {
     const { policy, stored } = await storedAICover({ ...noLogo, policyType: "ethics" });
@@ -245,6 +247,8 @@ const SETUP = {
     const image = { id: "lost", name: "Lost picture", type: "image", assetId: "gone-1", altText: "Harbor", x: 30, y: 180, width: 90, height: 60, zIndex: 60, rotation: 0, opacity: 1, visible: true, locked: false, fit: "cover", focalPoint: { x: 50, y: 50 } };
     return { policy: { ...noLogo, coverComposition: { ...cover, background: { ...cover.background, assetId: "gone-2" }, elements: [...cover.elements, image] }, activeCoverVariant: "manual", coverChosen: true } };
   },
+  // A wide logo nothing has shown yet.
+  widelogo: () => ({ policy: { company: { ...company, companyLogo: `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="60"><rect width="600" height="60" fill="#0F3D33"/></svg>').toString("base64")}` }, coverChosen: true } }),
   glyphs: () => ({ policy: { company, coverComposition: glyphCover(), activeCoverVariant: "manual", coverChosen: true } }),
 };
 
@@ -1339,6 +1343,42 @@ const GROUPS = {
     assert.equal(await layer("ai-cover-metadata").count(), 0, "a line that never printed came back");
   }, "leave"),
 
+  older: async ({ check, page, layer, box, click, edit, saved }) => {
+    const id = "ai-cover-policyTitle";
+    const words = () => layer(id).evaluate((node) => { const text = node.querySelector("div") ?? node; const style = getComputedStyle(text); return { lines: text.innerText.trim().split("\n"), stroke: style.webkitTextStrokeWidth, shadow: style.textShadow }; });
+    const shadow = (name) => page.locator("[data-cover-inspector]").getByRole("radiogroup", { name: "Shadow" }).getByRole("radio", { name });
+    await check("an older AI cover shows the thin edge and the lines it prints, without the page border", async () => {
+      await layer(id).waitFor();
+      const shown = await words();
+      assert.deepEqual(shown.lines, ["Labour & Human", "Rights", "Policy"]);
+      assert.ok(parseFloat(shown.stroke) > 0 && shown.shadow === "none", JSON.stringify(shown));
+      assert.equal(await page.locator("[data-cover-print-frame]").count(), 0);
+    });
+    await check("its letters look the same while typing", async () => {
+      await page.evaluate(() => document.fonts.ready);
+      await page.addStyleTag({ content: "[data-inline-text]{caret-color:transparent!important} [data-inline-text]::selection{background:transparent!important} [data-cover-page] > :not(:first-child){visibility:hidden!important}" });
+      const picture = async () => { const at = await box(layer(id)); return sharp(await page.screenshot({ clip: { x: at.x, y: at.y, width: at.width, height: at.height } })).removeAlpha().raw().toBuffer(); };
+      const before = await picture();
+      await edit(id);
+      const during = await picture();
+      await page.keyboard.press("Escape");
+      let changed = 0;
+      for (let index = 0; index < before.length; index += 1) if (Math.abs(before[index] - during[index]) > 24) changed += 1;
+      assert.equal(changed, 0, `${changed} values changed`);
+    });
+    await check("the edge can be left for the soft shadow and taken back", async () => {
+      const stored = (value) => saved((policy) => policy.aiCoverComposition.elements.find((element) => element.id === id)?.shadow === value, `the shadow is not ${value}`);
+      await click(id);
+      assert.equal(await shadow("Edge").getAttribute("aria-checked"), "true");
+      await shadow("Soft").click();
+      await stored(true);
+      assert.notEqual((await words()).shadow, "none");
+      await page.locator("[data-cover-inspector]").getByRole("button", { name: "Underline" }).click();
+      await shadow("Edge").click();
+      await stored("edge");
+    });
+  },
+
   aidesign: async ({ check, page, saved, session, layer }) => {
     const openCoverSection = async () => {
       await page.getByRole("button", { name: "Design", exact: true }).click();
@@ -2263,6 +2303,16 @@ const GROUPS = {
       const rows = Math.round((title.bottom - title.top) / (title.size * element.lineHeight));
       assert.equal(rows, lines.length, `the title takes ${rows} lines: ${JSON.stringify(heights)}`);
       assert.ok(heights.filter(({ text }) => /Effective|Revision/.test(text)).every(({ top }) => top >= title.bottom - title.size * 0.4), "the title runs over the dates");
+    });
+  },
+
+  widelogo: async ({ check, page, layer, box }) => {
+    await check("the standard cover opens laid out around the logo as it prints", async () => {
+      const mm = 210 / (await box(page.locator("[data-cover-page]"))).width;
+      const logo = await box(layer("cover-logo")), title = await box(layer(TITLE));
+      near(logo.height / logo.width, 0.1, 0.01, "the logo's box has another shape than the logo");
+      // The brand row is at least 34 px tall, and the title starts 42 px under it.
+      near((title.y - logo.y) * mm, (34 + 42) * 25.4 / 96, 0.5, "the title is not where the PDF prints it");
     });
   },
 

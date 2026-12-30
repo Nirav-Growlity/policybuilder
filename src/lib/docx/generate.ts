@@ -1299,7 +1299,7 @@ function editableCoverTextBox(element: EditableCoverTextElement, value: string, 
     const font = escapeXml(coverTextWordFont(element, { ...presentation, fontFamily: family }, composition)?.name ?? family);
     const color = documentHex(presentation.gradient?.to ?? (presentation.hollow && presentation.outline ? presentation.outline.color : presentation.color));
     const underline = element.underline ? `<w:u w:val="single"${presentation.gradient || presentation.hollow ? ` w:color="${color}"` : ""}/>` : "";
-    return `<w:rPr><w:rFonts w:ascii="${font}" w:cs="${font}" w:eastAsia="${font}" w:hAnsi="${font}"/>${presentation.bold ? "<w:b/><w:bCs/>" : ""}${element.italic ? "<w:i/><w:iCs/>" : ""}${underline}${presentation.textShadow && !composition.authored ? '<w:shadow w:val="true"/>' : ""}<w:color w:val="${color}"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/>${characterSpacing}${composition.authored ? coverWordEffects(presentation, element, family) : legacyFill}</w:rPr>`;
+    return `<w:rPr><w:rFonts w:ascii="${font}" w:cs="${font}" w:eastAsia="${font}" w:hAnsi="${font}"/>${presentation.bold ? "<w:b/><w:bCs/>" : ""}${element.italic ? "<w:i/><w:iCs/>" : ""}${underline}${presentation.edge ? '<w:shadow w:val="true"/>' : ""}<w:color w:val="${color}"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/>${characterSpacing}${composition.authored ? coverWordEffects(presentation, element, family) : legacyFill}</w:rPr>`;
   };
   const words = (text: string, first: boolean) => `${first ? "" : "<w:br/>"}<w:t xml:space="preserve">${escapeXml(text)}</w:t>`;
   // Word would pick any font for a character this one lacks, so those get a run in the font the other outputs use.

@@ -5,7 +5,9 @@ import { COVER_MAX_IMAGES } from "@/lib/cover-composition";
 import { coverGallery } from "@/lib/cover-gallery";
 import { pictureCover, pictureLayouts } from "@/lib/cover-gallery/on-picture";
 import { makeSamplePolicy } from "@/lib/store";
-import type { CoverComposition } from "@/lib/types";
+import type { CoverComposition, CoverTextElement, Policy, PolicyType } from "@/lib/types";
+import { toAuthoredCover } from "@/lib/authored-cover";
+import { savedAICover } from "@/scripts/saved-ai-cover";
 import { LOGO_PLATE_ID, logoOnPlate } from "@/lib/logo-mark";
 import { chosenFields, coverFields, createCoverWriter, type CoverSnapshot } from "../cover-editor-state";
 import { COVER_CLIPBOARD_TYPE, readClipboard, usableIn, writeClipboard } from "./clipboard";
@@ -377,4 +379,40 @@ test("waiting for uploads covers the ones added meanwhile, and says when one fai
   second(false);
   await waiting;
   assert.deepEqual([ended, jobs.busy()], [false, false]);
+});
+
+/** An AI cover from before the editor, opened in it, with a title in lines no box width gives. */
+function openOlder() {
+  const older: Policy = { ...policy, policyType: "labour-human-rights" as PolicyType };
+  const saved = savedAICover("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL3zgAAAABJRU5ErkJggg==", { titleFont: "Archivo" });
+  const editor = createCoverEditor({ doc: { slot: "ai", standard: false, composition: toAuthoredCover(older, saved) }, policy: older });
+  const text = (id: string) => currentComposition(editor.get()).elements.find((element) => element.id === id) as CoverTextElement;
+  return { editor, commands: createCommands(editor, () => "one"), text, lines: () => textLayout(older, text("ai-cover-policyTitle")).lines };
+}
+
+test("new and copied text on an older AI cover gets the thin edge of the text around it", () => {
+  const { editor, commands, text } = openOlder();
+  editor.select(["ai-cover-companyName"]);
+  commands.duplicate();
+  assert.equal(text(editor.get().selection[0]).shadow, "edge");
+  commands.addText("body");
+  editor.settle();
+  assert.equal(text(editor.get().selection[0]).shadow, "edge");
+});
+
+test("an older title keeps its lines when it is moved, and wraps as usual once its box or words change", () => {
+  const { editor, commands, lines } = openOlder();
+  const kept = ["Labour & Human", "Rights", "Policy"];
+  const id = "ai-cover-policyTitle";
+  assert.deepEqual(lines(), kept);
+  editor.select([id]);
+  commands.nudge({ x: 5, y: 0 });
+  editor.settle();
+  assert.deepEqual(lines(), kept);
+  editor.commitText([id], (element) => ({ ...element, width: 125 }));
+  assert.deepEqual(lines(), ["Labour & Human", "Rights Policy"]);
+  editor.undo();
+  assert.deepEqual(lines(), kept);
+  editor.commitText([id], (element) => ({ ...element, content: { kind: "literal", text: "Labour & Human Rights Rules" } }));
+  assert.deepEqual(lines(), ["Labour & Human", "Rights Rules"]);
 });

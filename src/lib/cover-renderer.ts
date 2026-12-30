@@ -1,4 +1,4 @@
-import { COVER_BACKGROUND_OVERSCAN, COVER_HEIGHT_MM, COVER_SOFT_SHADOW, COVER_WIDTH_MM, coverTextValue, getCoverTextPresentation, type CoverTextSource } from "./cover-composition";
+import { COVER_BACKGROUND_OVERSCAN, COVER_HEIGHT_MM, COVER_SOFT_SHADOW, COVER_TEXT_EDGE, COVER_WIDTH_MM, coverTextFit, coverTextValue, getCoverTextPresentation, type CoverTextSource } from "./cover-composition";
 import { COVER_FONT_GAPS, COVER_LETTER_METRICS } from "./cover-letter-metrics";
 import { COVER_DISPLAY_SIZES, COVER_FONT_METRICS, COVER_ITALIC_WIDTH, COVER_METRIC_CHARACTERS } from "./cover-font-metrics";
 import { entryOf, escapeXml, visibleCharacters } from "./plain-text";
@@ -190,12 +190,17 @@ export type CoverTextLayout = {
   contentHeightMm: number;
 };
 
+/** The line breaks an older cover was opened with, while nothing they depend on has changed. */
+function keptCoverLines(value: string, element: CoverTextElement): string[] | undefined {
+  return element.keptLines?.fit === coverTextFit(value, element) ? element.keptLines.lines : undefined;
+}
+
 /** Authored text keeps its size and grows its box; other covers shrink text to fit the box, as they always have. */
 export function resolveCoverTextLayout(value: string, element: CoverTextElement, composition: CoverTextSource): CoverTextLayout {
   const presentation = getCoverTextPresentation(element, composition);
   const measure = (fontSize: number) => {
     const lines = composition.authored
-      ? wrapText(value, element.width, (text) => measureCoverTextMm(text, element, fontSize, presentation.letterSpacing))
+      ? keptCoverLines(value, element) ?? wrapText(value, element.width, (text) => measureCoverTextMm(text, element, fontSize, presentation.letterSpacing))
       : wrapLegacyText(value, element.width, fontSize, presentation.letterSpacing);
     const contentHeightMm = lines.length * fontSize * MM_PER_POINT * element.lineHeight;
     return { lines, contentHeightMm, fits: Boolean(composition.authored) || contentHeightMm <= element.height };
@@ -227,11 +232,12 @@ export function resolveCoverTextLayout(value: string, element: CoverTextElement,
 /**
  * The lines of an older cover's text as they really print, and the height of
  * one. Its lines come from estimated widths, and every output breaks a line
- * that turns out too wide again.
+ * that turns out too wide again. `measure` is how wide one output draws a text;
+ * without it the widest counts.
  */
-export function drawnCoverTextRows(element: CoverTextElement, { presentation, lines }: CoverTextLayout): { lines: string[]; rowMm: number } {
+export function drawnCoverTextRows(element: CoverTextElement, { presentation, lines }: CoverTextLayout, measure?: (text: string) => number): { lines: string[]; rowMm: number } {
   const { fontSize, letterSpacing, bold } = presentation;
-  const drawn = lines.flatMap((line) => wrapText(line, element.width, (text) => measureCoverTextMm(text, { ...element, bold }, fontSize, letterSpacing)));
+  const drawn = lines.flatMap((line) => wrapText(line, element.width, measure ?? ((text) => measureCoverTextMm(text, { ...element, bold }, fontSize, letterSpacing))));
   return { lines: drawn, rowMm: fontSize * MM_PER_POINT * element.lineHeight };
 }
 
@@ -434,9 +440,11 @@ function letteringMarkup(element: CoverTextElement, layout: CoverTextLayout, inc
   const shadow = offsetShadow ? `<g transform="translate(${offsetShadow.x} ${offsetShadow.y})">${letters(() => offsetShadow.color, offsetShadow.color)}</g>`
     : presentation.textShadow ? COVER_SOFT_SHADOW.map(({ y, blur, opacity }, index) => `<filter id="${id(`shadow-${index}`)}" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="${blur / 2 * 25.4 / 96}"/></filter><g transform="translate(0 ${y * 25.4 / 96})" opacity="${opacity}" filter="url(#${id(`shadow-${index}`)})">${letters(() => "#000000", "#000000")}</g>`).join("")
     : "";
+  const edge = presentation.edge ? ` style="stroke:${COVER_TEXT_EDGE.color};stroke-width:${COVER_TEXT_EDGE.widthMm};paint-order:stroke fill"` : "";
   const range = coverLineGradientEm(element);
   const gradients = gradient ? lines.map((line, index) => `<linearGradient id="${id(`gradient-${index}`)}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${line.y + range.start * em}" y2="${line.y + range.end * em}"><stop offset="0" stop-color="${gradient.from}"/><stop offset="1" stop-color="${gradient.to}"/></linearGradient>`).join("") : "";
-  return `${bands}${shadow}${gradients}${letters((index) => hollow ? "none" : gradient ? `url(#${id(`gradient-${index}`)})` : presentation.color, outline?.color)}`;
+  const drawn = letters((index) => hollow ? "none" : gradient ? `url(#${id(`gradient-${index}`)})` : presentation.color, outline?.color);
+  return `${bands}${shadow}${gradients}${edge ? `<g${edge}>${drawn}</g>` : drawn}`;
 }
 
 function elementMarkup(policy: Policy, composition: CoverComposition, element: CoverElement, includeText: boolean, resolveAsset: (assetId: string | undefined) => string | undefined, resolveImage?: CoverSvgOptions["resolveImage"]): string {

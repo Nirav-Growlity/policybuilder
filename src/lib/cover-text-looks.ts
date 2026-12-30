@@ -96,7 +96,7 @@ export function readableOn(policy: Policy, composition: CoverComposition, texts:
   const under = grounds(texts);
   let shaded = [...texts];
   for (const ink of new Set(coverTextInks(policy, composition, texts[0]))) {
-    const { colour } = readableCoverColour(ink, under, Boolean(texts[0].shadow), own);
+    const { colour } = readableCoverColour(ink, under, texts[0].shadow === true, own);
     shaded = shaded.map((text) => recoloured(text, ink, colour));
   }
   if (reads(shaded)) return shaded;

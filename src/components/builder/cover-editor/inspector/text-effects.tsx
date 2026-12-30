@@ -11,7 +11,7 @@ import { useSwatches } from "./swatches";
 import styles from "../cover-editor.module.css";
 
 type Letters = "solid" | "gradient" | "outline";
-type Shadow = "none" | "soft" | "offset";
+type Shadow = "none" | "edge" | "soft" | "offset";
 type Patch = (element: CoverTextElement) => Partial<CoverTextElement>;
 
 const LEAST_OUTLINE_PT = 0.25;
@@ -23,7 +23,7 @@ const lettersOf = (element: CoverTextElement): Letters => {
   const { hollow, gradient } = printed(element);
   return hollow ? "outline" : gradient ? "gradient" : "solid";
 };
-const shadowOf = (element: CoverTextElement): Shadow => element.offsetShadow ? "offset" : element.shadow ? "soft" : "none";
+const shadowOf = (element: CoverTextElement): Shadow => element.offsetShadow ? "offset" : element.shadow === "edge" ? "edge" : element.shadow ? "soft" : "none";
 
 /** Whether the text's own color prints, rather than a gradient or only an outline. */
 export const printsColor = (element: CoverTextElement) => lettersOf(element) === "solid";
@@ -62,6 +62,9 @@ export function TextEffects({ elements }: { elements: readonly CoverTextElement[
   const outlined = elements.every((element) => element.outline);
   const highlighted = elements.every((element) => element.highlight);
   const noShadow = elements.every((element) => !printsColor(element));
+  // Only text from an older AI cover has the thin edge. The choice stays while that text is selected, so it can be taken back.
+  const [edged, setEdged] = React.useState<string | null>(null);
+  if (edged !== key && elements.some((element) => element.shadow === "edge")) setEdged(key);
   const thickest = Math.min(...elements.map(widestOutline));
 
   /** Letters filled again: an outline in their own color was only there because they were empty. */
@@ -72,7 +75,7 @@ export function TextEffects({ elements }: { elements: readonly CoverTextElement[
     return { hollow: true, outline: element.outline ?? { color: element.color, width: widestOutline(element) } };
   });
   const chooseShadow = (next: Shadow) => set((element) => ({
-    shadow: next === "soft" || undefined,
+    shadow: next === "edge" ? "edge" : next === "soft" || undefined,
     offsetShadow: next === "offset" ? element.offsetShadow ?? { color: against(element.color, 1.8), x: 0.8, y: 0.8 } : undefined,
   }));
 
@@ -81,6 +84,15 @@ export function TextEffects({ elements }: { elements: readonly CoverTextElement[
   const outlineColor = read((element) => element.outline?.color ?? null);
   const offsetColor = read((element) => element.offsetShadow?.color ?? null);
   const highlightColor = read((element) => element.highlight?.color ?? null);
+  const shadows = (
+    <Segmented<Shadow> label="Shadow" size="small" value={noShadow ? "none" : shadow ?? ("" as Shadow)} onChange={chooseShadow} options={[
+      { value: "none", label: "None", disabled: noShadow },
+      ...(edged === key ? [{ value: "edge" as const, label: "Edge", disabled: noShadow }] : []),
+      { value: "soft", label: "Soft", disabled: noShadow },
+      { value: "offset", label: "Offset", disabled: noShadow },
+    ]} />
+  );
+
   return (
     <Section title="Effects">
       <Segmented<Letters> label="Letters" size="small" value={letters ?? ("" as Letters)} onChange={chooseLetters} options={[
@@ -106,13 +118,8 @@ export function TextEffects({ elements }: { elements: readonly CoverTextElement[
         </>
       ) : null}
 
-      <FieldRow label="Shadow">
-        <Segmented<Shadow> label="Shadow" size="small" value={noShadow ? "none" : shadow ?? ("" as Shadow)} onChange={chooseShadow} options={[
-          { value: "none", label: "None", disabled: noShadow },
-          { value: "soft", label: "Soft", disabled: noShadow },
-          { value: "offset", label: "Offset", disabled: noShadow },
-        ]} />
-      </FieldRow>
+      {/* Four choices need the whole width. */}
+      {edged === key ? <><span className={styles.fieldLabel}>Shadow</span>{shadows}</> : <FieldRow label="Shadow">{shadows}</FieldRow>}
       {noShadow ? <p className={styles.quietText}>Only solid letters can have a shadow.</p> : null}
       {shadow === "offset" && !noShadow ? (
         <>

@@ -290,8 +290,8 @@
     box(width: width, height: height, rotate(layer.rotation * 1deg, origin: center + horizon, reflow: false, content)))
 }
 
-// The AI cover's soft text shadow becomes a dark outline painted behind the
-// glyphs (SVG `paint-order: stroke fill`), as in the Word export. Typst strokes
+// The thin edge of older AI covers is a dark outline painted behind the
+// glyphs (SVG `paint-order: stroke fill`). Typst strokes
 // on top of the fill, so the outlines are drawn on their own in a first pass
 // (`outlinePass`), exported as SVG and placed under the text: they are shapes,
 // not a second copy of the text, so copying the title gets it once. Authored
@@ -312,7 +312,7 @@
     for layer in run.texts { cover-text(layer, origin) }
   }
   // The cover hides the border in the page background, and Chromium draws it on top.
-  if border-on(1) { place(top + left, dx: origin.x, dy: origin.y, page-border()) }
+  if c.border and border-on(1) { place(top + left, dx: origin.x, dy: origin.y, page-border()) }
 }
 
 // ---------------------------------------------------------------- contents
@@ -862,7 +862,7 @@
 // ---------------------------------------------------------------- document
 
 #if outline-pass {
-  for layer in m.cover.runs.first().texts { cover-text(layer, (x: 0pt, y: 0pt), stroke: if layer.clip { outline-stroke } else { none }) }
+  for layer in m.cover.runs.first().texts { cover-text(layer, (x: 0pt, y: 0pt), stroke: if layer.outline { outline-stroke } else { none }) }
 } else {
   if m.cover.kind == "composition" { composition-cover() } else { standard-cover() }
   pagebreak()

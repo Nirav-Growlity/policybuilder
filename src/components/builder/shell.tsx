@@ -9,7 +9,7 @@ import { motion } from "motion/react";
 import { useBuilder, getStepOrder } from "@/lib/store";
 import type { StepId } from "@/lib/types";
 import { getPolicyProfile, getPolicySteps } from "@/lib/constants";
-import { DesignInspector } from "@/components/builder/design-inspector";
+import { DesignInspector, openDesignAt } from "@/components/builder/design-inspector";
 import { usePolicyDownload } from "@/components/builder/dock-sections";
 import { PolicyProgressPill } from "@/components/builder/policy-progress-pill";
 import { Modal } from "@/components/ui/modal";
@@ -220,6 +220,13 @@ export function BuilderShell({
     setWorkflowOpen(false);
     setDesignOpen(true);
   };
+  const [coverVisits, setCoverVisits] = React.useState(0);
+  const openCoverDesign = () => {
+    openDesignAt("cover");
+    // Design may be open at another section already.
+    setCoverVisits((count) => count + 1);
+    enterDesign();
+  };
   const enterReview = () => {
     setWorkflowOpen(false);
     setDesignOpen(false);
@@ -319,7 +326,7 @@ export function BuilderShell({
             {modeButton("review", "Review & export", enterReview)}
           </div>}
           <div className={styles.headerEnd}>
-            {!coverEditingNow && <PolicyProgressPill onOpen={openSection} />}
+            {!coverEditingNow && <PolicyProgressPill onOpen={openSection} onOpenCover={openCoverDesign} />}
             {taskChip}
             {mode === "write" && policyMenu}
             {mode === "write" && <button ref={previewTrigger} type="button" aria-pressed={previewOpen} aria-controls={previewOpen ? "builder-preview" : undefined} onClick={togglePreview} className={clsx(styles.headerButton, previewOpen && styles.headerButtonActive)}>Preview</button>}
@@ -332,7 +339,7 @@ export function BuilderShell({
           {mode === "design" ? (
             <div className={styles.designLayout}>
               <h1 className="sr-only">Document design</h1>
-              <DesignInspector open mobile={narrowViewport} onClose={exitDesign} />
+              <DesignInspector key={coverVisits} open mobile={narrowViewport} onClose={exitDesign} />
               <section aria-label="Document preview" className={styles.designPreview}>
                 <div className={styles.paneHeader}><h2 className={styles.paneTitle}>Document preview</h2></div>
                 <div className={styles.designPreviewBody}>

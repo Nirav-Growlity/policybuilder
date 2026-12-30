@@ -30,7 +30,7 @@ export function settlePushedText(before: Page, after: Page, own: readonly string
     const found = under(page, text);
     return found ? Math.min(1, coverTextReadability(page.policy, page.composition, found)) : 1;
   };
-  const inks = (page: Page, text: CoverTextElement) => JSON.stringify([coverTextInks(page.policy, page.composition, text), Boolean(text.shadow)]);
+  const inks = (page: Page, text: CoverTextElement) => JSON.stringify([coverTextInks(page.policy, page.composition, text), text.shadow || false]);
   /** Elsewhere than it was. A title starts at the same place when it only gets longer. */
   const moved = (text: CoverTextElement, was: CoverTextElement) => Math.abs(text.y - was.y) >= 0.05
     || (title.has(text.id) && (text.height !== was.height || text.width !== was.width || text.fontSize !== was.fontSize));
@@ -61,11 +61,11 @@ export function settlePushedText(before: Page, after: Page, own: readonly string
 function settledTitle({ policy, composition }: Page, text: CoverTextElement, ground: CoverGround, own: string): CoverTextElement {
   const under = coverTextGround(policy, composition, text, ground)!;
   let best = { text, score: coverTextReadability(policy, composition, under) };
-  for (const shadow of text.shadow ? [true] : [false, true]) {
+  for (const shadow of text.shadow === true ? [true] : [false, true]) {
     const inks = coverTextInks(policy, composition, text).map((ink) => ({ ink, ...readableCoverColour(ink, [under], shadow, own) }));
     const next = inks.reduce((item, { ink, colour }) => recoloured(item, ink, colour), shadow ? { ...text, shadow: true } : text);
     // The shadow is black, and some effects print without one.
-    if (shadow && !text.shadow && (inks.some(({ colour }) => isDark(colour)) || !getCoverTextPresentation(next, composition).textShadow)) continue;
+    if (shadow && text.shadow !== true && (inks.some(({ colour }) => isDark(colour)) || !getCoverTextPresentation(next, composition).textShadow)) continue;
     const score = Math.min(...inks.map((item) => item.score));
     if (score > best.score) best = { text: next, score };
     if (score >= 1) break;

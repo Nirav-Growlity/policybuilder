@@ -71,7 +71,7 @@ function textLayer(policy: Policy, composition: CoverComposition, kind: TextStar
     align: style.align,
     lineHeight: heading ? 1.15 : 1.4,
     letterSpacing: 0,
-    ...(style.shadow ? { shadow: true } : {}),
+    ...(style.shadow ? { shadow: style.shadow } : {}),
   };
   return withPrintedHeight(policy, clearOf(composition, element));
 }
@@ -114,7 +114,7 @@ function detailsStyle(policy: Policy, composition: CoverComposition, rows: numbe
     lineHeight,
     color: style.bodyColor,
     align: style.align,
-    ...(style.shadow ? { shadow: true } : {}),
+    ...(style.shadow ? { shadow: style.shadow } : {}),
   };
 }
 

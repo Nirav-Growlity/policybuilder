@@ -5,6 +5,7 @@ import { useBuilder, getStepOrder, initialPolicy, stepToKeep } from "@/lib/store
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { BuilderShell } from "@/components/builder/shell";
+import { createdPolicyCover } from "@/components/builder/ai-cover-workflow";
 import { PolicyMenu } from "@/components/builder/policy-menu";
 import { TaskPopover } from "@/components/builder/task-popover";
 import { StepStructure } from "@/components/builder/steps/step-structure";
@@ -494,7 +495,7 @@ function BuilderClientWorkspace() {
   // Only a draft created a moment ago with "Create policy" is written, and only once.
   React.useEffect(() => {
     if (!draftId || workspaceState !== "ready" || workspaceScope?.documentId !== draftId) return;
-    if (takeWriteWhenOpened(draftId)) writePolicySections(push);
+    if (takeWriteWhenOpened(draftId)) writePolicySections(push, { cover: createdPolicyCover });
   }, [draftId, push, workspaceScope, workspaceState]);
 
   // The writing belongs to this policy, so it ends when another one opens or the builder closes.
@@ -583,7 +584,7 @@ function BuilderClientWorkspace() {
     setStarting(null);
     if (start !== "write") return;
     updatePolicy((current) => ({ responsibilities: rolesFor(start, current) }));
-    writePolicySections(push);
+    writePolicySections(push, { cover: createdPolicyCover });
   };
 
   React.useEffect(() => {
@@ -637,7 +638,7 @@ function BuilderClientWorkspace() {
     }
 
     flushDraftForTaskRef.current = flushForNavigation;
-    const unregisterNavigationFlush = registerNavigationFlush(() => flushForNavigation(), saveNow);
+    const unregisterNavigationFlush = registerNavigationFlush(() => flushForNavigation(), saveNow, { documentId: backendDocumentId, lockVersion: () => backendLockVersion.current });
 
     const beforeUnload = (event: BeforeUnloadEvent) => {
       const stateChanged = JSON.stringify(currentState()) !== lastSavedState.current;

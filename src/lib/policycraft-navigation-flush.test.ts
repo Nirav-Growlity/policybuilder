@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { flushPendingNavigation, registerNavigationFlush, savePendingChanges } from "./policycraft-navigation-flush";
+import { flushPendingNavigation, openDraftVersion, registerNavigationFlush, savePendingChanges } from "./policycraft-navigation-flush";
 
 test("resolves immediately when no builder flush is registered", async () => {
   await flushPendingNavigation();
@@ -51,4 +51,15 @@ test("saving inside the builder does not get it ready to be left", async () => {
   unregister();
   await savePendingChanges();
   assert.deepEqual(events, ["save", "leave"]);
+});
+
+test("the version of the open policy is known while the builder shows it, and of no other", () => {
+  let version = 4;
+  const unregister = registerNavigationFlush(async () => {}, async () => {}, { documentId: "a", lockVersion: () => version });
+  version = 5;
+  assert.equal(openDraftVersion("a"), 5);
+  assert.equal(openDraftVersion("b"), undefined);
+  assert.equal(openDraftVersion(undefined), undefined);
+  unregister();
+  assert.equal(openDraftVersion("a"), undefined);
 });

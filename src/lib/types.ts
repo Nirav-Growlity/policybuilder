@@ -399,7 +399,10 @@ export type CoverTextElement = CoverElementGeometry & {
   uppercase?: boolean;
   /** Omitted means top. */
   verticalAlign?: "top" | "middle" | "bottom";
-  shadow?: boolean;
+  /** True is the soft shadow. "edge" is the thin dark edge AI covers printed with before they could be edited. */
+  shadow?: boolean | "edge";
+  /** Line breaks kept from a cover made before the editor, which no box width gives. They hold for these words in this width and lettering only: see `keptCoverLines`. */
+  keptLines?: { lines: string[]; fit: string };
   /*
    * Lettering effects, for authored covers only. What is saved may not all
    * print together: `getCoverTextPresentation` says what does.
@@ -481,6 +484,8 @@ export type CoverComposition = {
   madeFrom?: CoverOrigin;
   /** The policy title the layers were last laid out for. Under another one the title may need another size. */
   titled?: string;
+  /** False on covers made before the editor: their picture has always hidden the policy's page border in the PDF. */
+  pageBorder?: false;
   background: {
     color: string;
     assetId?: string;

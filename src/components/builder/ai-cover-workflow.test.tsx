@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AICoverWorkflow, generateAndApplyAICover, generateAutomaticAICover, generateRequestedAICover, showCoverGeneration } from "./ai-cover-workflow";
+import { AICoverWorkflow, createdPolicyCover, generateAndApplyAICover, generateAutomaticAICover, generateRequestedAICover, showCoverGeneration } from "./ai-cover-workflow";
 import { makeSamplePolicy, useBuilder } from "@/lib/store";
-import { usePolicyCraftScope } from "@/lib/policycraft-client-scope";
+import { closeOpenPolicy, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
+import { registerNavigationFlush } from "@/lib/policycraft-navigation-flush";
 import type { PolicyCraftWorkspaceScope } from "@/lib/policycraft-access-types";
-import type { CoverComposition } from "@/lib/types";
+import type { CoverComposition, Policy } from "@/lib/types";
 
 const FIRST: PolicyCraftWorkspaceScope = { userId: "manager-a", role: "manager", organizationId: 11, organizationName: "Northwind", documentId: "policy-a" };
 const COMPOSITION: CoverComposition = {
@@ -56,6 +57,9 @@ test("preview and export callers share one in-flight AI cover generation", async
   }
 });
 
+/** Its covers stay in memory, so the other tests use another policy. */
+const LEFT_POLICY = { ...FIRST, documentId: "policy-left" };
+
 /** Asks for a cover in one place, goes to another, and lets the cover arrive there. Returns what was applied and what was sent to the library. */
 async function leaveWhileGenerating(to: PolicyCraftWorkspaceScope | null) {
   const originalFetch = globalThis.fetch;
@@ -72,10 +76,10 @@ async function leaveWhileGenerating(to: PolicyCraftWorkspaceScope | null) {
   };
   const { setScope } = usePolicyCraftScope.getState();
   try {
-    setScope(FIRST);
-    const pending = generateAndApplyAICover(makeSamplePolicy(), (next) => { applied.push(next); }, FIRST);
+    setScope(LEFT_POLICY);
+    const pending = generateAndApplyAICover(makeSamplePolicy(), (next) => { applied.push(next); }, LEFT_POLICY);
     // The builder has no workspace while it opens another policy.
-    if (to !== FIRST) setScope(null);
+    if (to !== LEFT_POLICY) setScope(null);
     setScope(to);
     arrive!(Response.json({ composition: COMPOSITION }));
     const outcome = await pending.then(() => "applied", (cause: Error) => cause.message);
@@ -89,7 +93,7 @@ async function leaveWhileGenerating(to: PolicyCraftWorkspaceScope | null) {
 test("a cover goes to the policy it was asked for, and else to the library of its organization", async () => {
   const left = "This policy is no longer open.";
   const kept = [{ orgId: "11", policyType: makeSamplePolicy().policyType }];
-  assert.deepEqual(await leaveWhileGenerating(FIRST), { applied: [COMPOSITION], saved: [], outcome: "applied" });
+  assert.deepEqual(await leaveWhileGenerating(LEFT_POLICY), { applied: [COMPOSITION], saved: [], outcome: "applied" });
   assert.deepEqual(await leaveWhileGenerating({ ...FIRST, documentId: "policy-b" }), { applied: [], saved: kept, outcome: left }, "another policy of the same organization");
   assert.deepEqual(await leaveWhileGenerating({ ...FIRST, organizationId: 12, organizationName: "Contoso" }), { applied: [], saved: kept, outcome: left }, "another organization");
   assert.deepEqual(await leaveWhileGenerating(null), { applied: [], saved: kept, outcome: left }, "no policy at all");
@@ -117,43 +121,312 @@ test("a cover being made is only shown in the policy it is for", () => {
   }
 });
 
-test("a policy whose text changes meanwhile still pays for one automatic cover", async () => {
+const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+
+/** The open policy with a faked server. `server.stored` is the cover another window saved with the policy. */
+async function withServer(run: (server: { covers: { policy: Policy; arrive: (response: Response) => void }[]; library: number; stored?: CoverComposition; version?: number }) => Promise<void>) {
   const originalFetch = globalThis.fetch;
-  const arrive: ((response: Response) => void)[] = [];
-  globalThis.fetch = () => new Promise<Response>((resolve) => { arrive.push(resolve); });
-  const { setScope } = usePolicyCraftScope.getState();
-  const policy = makeSamplePolicy();
-  const applied: string[] = [];
-  const ask = (name: string, title: string) => generateAutomaticAICover({ ...policy, purpose: title } as typeof policy, () => { applied.push(name); }, FIRST);
+  const server: Parameters<typeof run>[0] = { covers: [], library: 0 };
+  globalThis.fetch = async (input, init) => {
+    const { pathname } = new URL(String(input), "https://policycraft.invalid");
+    if (pathname.startsWith("/api/policycraft/documents/")) return Response.json({ document: { lockVersion: server.version, state: { policy: { aiCoverComposition: server.stored } } } });
+    if (pathname === "/api/policycraft/ai-cover") return await new Promise<Response>((resolve) => { server.covers.push({ policy: (JSON.parse(String(init!.body)) as { policy: Policy }).policy, arrive: resolve }); });
+    if (init?.method !== "POST") return Response.json({ templates: [] });
+    server.library += 1;
+    return Response.json({ id: "saved" });
+  };
   try {
-    setScope(FIRST);
-    const preview = ask("preview", "One section");
-    const download = ask("download", "Two sections");
-    assert.equal(arrive.length, 1, "one request");
-    assert.equal(useBuilder.getState().isAICoverGenerating, true);
-    arrive[0](Response.json({ composition: COMPOSITION }));
-    assert.deepEqual(await Promise.all([preview, download]), [COMPOSITION, COMPOSITION]);
-    assert.deepEqual(applied, ["preview"], "applied once");
-    assert.equal(useBuilder.getState().isAICoverGenerating, false);
-
-    // After a failure the next one asks again.
-    const failed = ask("retry", "Three sections");
-    arrive[1](Response.json({ error: "busy" }, { status: 503 }));
-    await assert.rejects(failed);
-    const again = ask("again", "Three sections");
-    assert.equal(arrive.length, 3);
-    arrive[2](Response.json({ composition: COMPOSITION }));
-    await again;
-
-    // One the user asked for with the button serves the preview and a download too.
-    const requested = generateRequestedAICover({ ...policy, purpose: "Four sections" } as typeof policy, () => { applied.push("button"); }, FIRST);
-    const joined = ask("joined", "Five sections");
-    assert.equal(arrive.length, 4);
-    arrive[3](Response.json({ composition: COMPOSITION }));
-    await Promise.all([requested, joined]);
-    assert.deepEqual(applied, ["preview", "again", "button"]);
+    useBuilder.getState().setPolicy(makeSamplePolicy());
+    usePolicyCraftScope.getState().setScope(FIRST);
+    await run(server);
+    await settle();
   } finally {
-    setScope(null);
+    usePolicyCraftScope.getState().setScope(null);
     globalThis.fetch = originalFetch;
   }
+}
+const policyNow = () => useBuilder.getState().policy;
+const edit = (patch: Partial<Policy>) => useBuilder.getState().updatePolicy(() => patch);
+const madeCover = () => Response.json({ composition: COMPOSITION });
+
+test("a policy whose text changes meanwhile still pays for one automatic cover, kept once", async () => withServer(async (server) => {
+  const preview = generateAutomaticAICover();
+  edit({ monitoring: "Changed meanwhile." });
+  const download = generateAutomaticAICover();
+  await settle();
+  edit({ monitoring: "And again." });
+  const third = generateAutomaticAICover();
+  assert.equal(server.covers.length, 1, "one request");
+  assert.equal(useBuilder.getState().isAICoverGenerating, true);
+  server.covers[0].arrive(madeCover());
+  const covers = await Promise.all([preview, download, third]);
+  assert.ok(covers.every((cover) => cover === covers[0]));
+  assert.equal(policyNow().activeCoverVariant, "ai");
+  assert.equal(policyNow().monitoring, "And again.");
+  await settle();
+  assert.equal(useBuilder.getState().isAICoverGenerating, false);
+  assert.equal(server.library, 1);
+}));
+
+test("after a failed cover the next one asks again, and one asked for with the button serves everyone", async () => withServer(async (server) => {
+  const failed = generateAutomaticAICover();
+  await settle();
+  server.covers[0].arrive(Response.json({ error: "OpenAI API key is not configured." }, { status: 503 }));
+  await assert.rejects(failed, /AI covers are not available yet/);
+  await settle();
+  const applied: string[] = [];
+  const requested = generateRequestedAICover(policyNow(), () => { applied.push("button"); }, FIRST);
+  const joined = generateAutomaticAICover();
+  await settle();
+  assert.equal(server.covers.length, 2);
+  server.covers[1].arrive(madeCover());
+  await Promise.all([requested, joined]);
+  assert.deepEqual(applied, ["button"]);
+}));
+
+test("the cover of a new policy waits for its turn, and whoever needs one meanwhile waits for it", async () => withServer(async (server) => {
+  let begin = () => {};
+  const made = createdPolicyCover.make(new Promise<void>((resolve) => { begin = resolve; }));
+  const preview = generateAutomaticAICover();
+  await settle();
+  assert.equal(server.covers.length, 0);
+  assert.equal(useBuilder.getState().isAICoverGenerating, false, "nothing is being made yet");
+  edit({ declaration: { ...policyNow().declaration, declaration: "Written just now." } });
+  begin();
+  await settle();
+  assert.equal(server.covers.length, 1);
+  assert.equal(server.covers[0].policy.declaration.declaration, "Written just now.");
+  const download = generateAutomaticAICover();
+  await settle();
+  server.covers[0].arrive(madeCover());
+  await Promise.all([made, preview, download]);
+  assert.equal(server.covers.length, 1);
+}));
+
+test("a new policy's cover that is called off costs nothing, and one asked for meanwhile takes its place", async () => {
+  await withServer(async (server) => {
+    const waiting = [createdPolicyCover.make(Promise.reject(new Error("Stopped."))), generateAutomaticAICover()];
+    for (const result of await Promise.allSettled(waiting)) assert.equal(result.status, "rejected");
+    assert.equal(server.covers.length, 0);
+    void generateAutomaticAICover().catch(() => {});
+    await settle();
+    assert.equal(server.covers.length, 1, "Review & export can still make one");
+    server.covers[0].arrive(madeCover());
+  });
+  await withServer(async (server) => {
+    let begin = () => {};
+    const made = createdPolicyCover.make(new Promise<void>((resolve) => { begin = resolve; }));
+    const requested = generateRequestedAICover(policyNow(), () => {}, FIRST);
+    begin();
+    await settle();
+    assert.equal(server.covers.length, 1);
+    server.covers[0].arrive(madeCover());
+    await Promise.all([made, requested]);
+    assert.equal(server.covers.length, 1);
+  });
 });
+
+test("a cover another window stored is used instead of paying for a second", async () => withServer(async (server) => {
+  server.stored = COMPOSITION;
+  await generateAutomaticAICover();
+  assert.equal(server.covers.length, 0);
+  assert.equal(policyNow().activeCoverVariant, "ai");
+}));
+
+test("while another window makes the cover this one waits, and pays for none when it leaves or a cover is chosen", async () => withServer(async (server) => {
+  const hold = async () => {
+    let release = () => {};
+    await new Promise<void>((held) => { void navigator.locks.request(`policycraft-cover:${FIRST.documentId}`, () => { held(); return new Promise<void>((done) => { release = done; }); }); });
+    return () => release();
+  };
+  for (const meanwhile of [() => edit({ coverChosen: true }), () => usePolicyCraftScope.getState().setScope({ ...FIRST, documentId: "policy-b" })]) {
+    const release = await hold();
+    const waiting = generateAutomaticAICover();
+    waiting.catch(() => {});
+    await settle();
+    assert.equal(server.covers.length, 0, "waits for the other window");
+    meanwhile();
+    release();
+    await assert.rejects(waiting);
+    edit({ coverChosen: undefined });
+  }
+  assert.equal(server.covers.length, 0);
+}));
+
+/** Opens a policy the way the builder does. `version` is the one this window has. Returns how to leave it for another page, where the last scope is still there. */
+function visit(documentId: string, { version = () => 1, save = async () => {}, policy = {} }: { version?: () => number; save?: () => Promise<void>; policy?: Partial<Policy> } = {}) {
+  const { setScope } = usePolicyCraftScope.getState();
+  setScope(null);
+  setScope({ ...FIRST, documentId });
+  useBuilder.getState().setPolicy({ ...makeSamplePolicy(), ...policy });
+  const unregister = registerNavigationFlush(save, save, { documentId, lockVersion: version });
+  return () => { unregister(); closeOpenPolicy(); };
+}
+
+test("coming back before the cover arrives uses that one, whoever needs it", async () => withServer(async (server) => {
+  let leave = visit("back-early");
+  const first = generateAutomaticAICover();
+  await settle();
+  leave();
+  leave = visit("back-early");
+  const preview = generateAutomaticAICover();
+  const retry = createdPolicyCover.make(Promise.resolve());
+  await settle();
+  assert.equal(server.covers.length, 1);
+  server.covers[0].arrive(madeCover());
+  await assert.rejects(first, /no longer open/);
+  assert.equal(await preview, await retry);
+  await settle();
+  assert.equal(policyNow().activeCoverVariant, "ai");
+  assert.deepEqual([server.covers.length, server.library], [1, 1]);
+  leave();
+
+  // Applied, so it is forgotten: the policy without a cover pays again.
+  leave = visit("back-early");
+  void generateAutomaticAICover();
+  await settle();
+  assert.equal(server.covers.length, 2);
+  server.covers[1].arrive(madeCover());
+  await settle();
+  leave();
+}));
+
+test("coming back after the cover arrived uses that one, and only in its own policy", async () => withServer(async (server) => {
+  let leave = visit("back-late");
+  generateAutomaticAICover().catch(() => {});
+  await settle();
+  leave();
+  leave = visit("other");
+  server.covers[0].arrive(madeCover());
+  await settle();
+  assert.equal(policyNow().aiCoverComposition, undefined);
+  assert.equal(server.library, 1);
+  void generateAutomaticAICover();
+  await settle();
+  assert.equal(server.covers.length, 2, "the other policy pays for its own");
+  server.covers[1].arrive(Response.json({ composition: { ...COMPOSITION, background: { ...COMPOSITION.background, color: "#000000" } } }));
+  await settle();
+  leave();
+  leave = visit("back-late");
+  await generateAutomaticAICover();
+  assert.equal(policyNow().aiCoverComposition?.background.color.toLowerCase(), "#ffffff");
+  assert.equal(policyNow().activeCoverVariant, "ai");
+  await settle();
+  assert.deepEqual([server.covers.length, server.library], [2, 2]);
+  leave();
+}));
+
+test("a cover that arrives after coming back is applied by itself, and a chosen cover stays in use", async () => withServer(async (server) => {
+  for (const [index, chosen] of [undefined, true].entries()) {
+    let leave = visit(`back-${index}`);
+    generateAutomaticAICover().catch(() => {});
+    await settle();
+    leave();
+    leave = visit(`back-${index}`);
+    if (chosen) edit({ activeCoverVariant: "manual", coverChosen: true });
+    server.covers[index].arrive(madeCover());
+    await settle();
+    assert.ok(policyNow().aiCoverComposition);
+    assert.equal(policyNow().activeCoverVariant, chosen ? "manual" : "ai");
+    assert.equal(server.library, index + 1);
+    leave();
+  }
+  assert.equal(server.covers.length, 2);
+}));
+
+test("a cover that arrives while no policy is open is not applied, although the last scope is still there", async () => withServer(async (server) => {
+  const leave = visit("closed");
+  generateAutomaticAICover().catch(() => {});
+  await settle();
+  leave();
+  assert.equal(usePolicyCraftScope.getState().scope?.documentId, "closed");
+  server.covers[0].arrive(madeCover());
+  await settle();
+  assert.equal(policyNow().aiCoverComposition, undefined);
+  assert.equal(server.library, 1);
+}));
+
+test("a cover that failed after leaving is asked for again, and a policy that chose a cover meanwhile forgets the waiting one", async () => withServer(async (server) => {
+  let leave = visit("failed");
+  generateAutomaticAICover().catch(() => {});
+  await settle();
+  leave();
+  leave = visit("failed");
+  server.covers[0].arrive(Response.json({ error: "No artwork." }, { status: 502 }));
+  await settle();
+  generateAutomaticAICover().catch(() => {});
+  await settle();
+  assert.equal(server.covers.length, 2);
+  leave();
+  leave = visit("elsewhere");
+  server.covers[1].arrive(madeCover());
+  await settle();
+  leave();
+  leave = visit("failed");
+  edit({ coverChosen: true });
+  edit({ coverChosen: undefined });
+  generateAutomaticAICover().catch(() => {});
+  await settle();
+  assert.equal(server.covers.length, 3);
+  server.covers[2].arrive(madeCover());
+  await settle();
+  leave();
+}));
+
+test("a window with an older version of the policy pays for no cover, and takes the stored one", async () => withServer(async (server) => {
+  server.version = 3;
+  const leave = visit("outdated", { version: () => 2 });
+  await assert.rejects(generateAutomaticAICover(), /^Error: This policy changed in another window\. Reload it before continuing\.$/);
+  await assert.rejects(generateAutomaticAICover(), /another window/);
+  assert.equal(server.covers.length, 0);
+  server.stored = COMPOSITION;
+  await generateAutomaticAICover();
+  assert.equal(server.covers.length, 0);
+  assert.ok(policyNow().aiCoverComposition);
+  leave();
+}));
+
+test("a save of this window that is still on its way is no other window", async () => withServer(async (server) => {
+  server.version = 3;
+  let mine = 2;
+  let answer = () => {};
+  const leave = visit("saving", { version: () => mine, save: () => new Promise((resolve) => { answer = () => { mine = 3; resolve(); }; }) });
+  const cover = generateAutomaticAICover();
+  await settle();
+  assert.equal(server.covers.length, 0, "it waits for the answer");
+  answer();
+  await settle();
+  assert.equal(server.covers.length, 1);
+  server.covers[0].arrive(madeCover());
+  await settle();
+  answer();
+  await cover;
+  leave();
+}));
+
+test("waiting for another window ends after four minutes, without a request", async (context) => withServer(async (server) => {
+  const leave = visit("waiting");
+  let release = () => {};
+  await new Promise<void>((held) => { void navigator.locks.request("policycraft-cover:waiting", () => { held(); return new Promise<void>((done) => { release = done; }); }); });
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let ended = "";
+  const waiting = generateAutomaticAICover().catch((error: Error) => { ended = error.message; });
+  context.mock.timers.tick(3 * 60_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ended, "");
+  context.mock.timers.tick(61_000);
+  await waiting;
+  context.mock.timers.reset();
+  assert.match(ended, /^Another window is still making the cover/);
+  release();
+  await settle();
+  assert.equal(useBuilder.getState().isAICoverGenerating, false);
+  assert.equal(server.covers.length, 0, "nor when its turn comes after all");
+  // Retry.
+  void generateAutomaticAICover();
+  await settle();
+  assert.equal(server.covers.length, 1);
+  server.covers[0].arrive(madeCover());
+  await settle();
+  leave();
+}));

@@ -6,11 +6,11 @@ import { withoutKeptCovers } from "@/lib/cover-composition";
 import { useBuilder } from "@/lib/store";
 import { useToast } from "@/components/ui/toast";
 import { generateAutomaticAICover } from "@/components/builder/ai-cover-workflow";
-import { arrivingAICover, mayGenerateCoverAutomatically } from "@/components/builder/cover-editor-state";
-import { policyCraftExportContext, policyCraftScopeKey, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
+import { mayGenerateCoverAutomatically } from "@/components/builder/cover-editor-state";
+import { policyCraftExportContext, policyCraftScopeKey, usePolicyCraftScope, whileThisPolicyIsOpen } from "@/lib/policycraft-client-scope";
 
 export function usePolicyDownload() {
-  const { policy, updatePolicy, includeAuthorSignature, authorSignatureDate } = useBuilder();
+  const { policy, includeAuthorSignature, authorSignatureDate } = useBuilder();
   const scope = usePolicyCraftScope((state) => state.scope);
   const { push } = useToast();
   const [exporting, setExporting] = React.useState<"pdf" | "docx" | null>(null);
@@ -18,6 +18,7 @@ export function usePolicyDownload() {
   const download = async (kind: "pdf" | "docx") => {
     const capturedScope = scope;
     const capturedScopeKey = policyCraftScopeKey(capturedScope);
+    const isOpen = whileThisPolicyIsOpen();
     setExporting(kind);
     try {
       const fileBase = (policy.company.name || "Policy").replace(/[^\w\s-]/g, "").replace(/\s+/g, "-");
@@ -25,13 +26,13 @@ export function usePolicyDownload() {
       let policyForExport = policy;
       if (mayGenerateCoverAutomatically(useBuilder.getState())) {
         try {
-          await generateAutomaticAICover(policy, (next) => updatePolicy(() => arrivingAICover(useBuilder.getState(), next)), capturedScope);
-          // Export the cover the document uses now: the user may have chosen another one meanwhile.
-          const { coverComposition, aiCoverComposition, activeCoverVariant } = useBuilder.getState().policy;
-          policyForExport = { ...policy, coverComposition, aiCoverComposition, activeCoverVariant };
+          await generateAutomaticAICover();
         } catch (cause) {
           push(`${cause instanceof Error ? cause.message : "The AI cover could not be generated."} Exporting the current cover instead.`, "info");
         }
+        // Export the cover the document uses now: the user may have chosen another one meanwhile.
+        const { coverComposition, aiCoverComposition, activeCoverVariant } = useBuilder.getState().policy;
+        if (isOpen()) policyForExport = { ...policy, coverComposition, aiCoverComposition, activeCoverVariant };
       }
       if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== capturedScopeKey) throw new Error("The workspace changed during export. Please retry.");
       // Cover and logo assets go up as IDs; the server resolves them (resolveCoverAssets).

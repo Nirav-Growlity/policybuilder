@@ -34,8 +34,8 @@ export function InlineText({ element, selectAll }: { element: CoverTextElement; 
   const layout = textLayout(policy, { ...element, content: { kind: "literal", text: draft.raw } });
   const shown = wrapped(draft.raw, element.uppercase, layout.lines);
   const { presentation } = layout;
-  // A field cannot draw outlines, gradients or highlights. The printed letters lie under it, and its own are see-through.
-  const effects = Boolean(presentation.gradient || presentation.outline || presentation.offsetShadow || presentation.highlight);
+  // A field cannot draw outlines, edges, gradients or highlights. The printed letters lie under it, and its own are see-through.
+  const effects = Boolean(presentation.gradient || presentation.outline || presentation.offsetShadow || presentation.highlight || presentation.edge);
   const drawn = effects && composition === null;
   const ink = presentation.gradient?.to ?? (presentation.hollow ? presentation.outline?.color : undefined) ?? presentation.color;
 

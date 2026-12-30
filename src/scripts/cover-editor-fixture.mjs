@@ -40,7 +40,8 @@ export const launchBrowser = () => chromium.launch({ channel: "msedge", headless
 /**
  * `policy` patches the sample policy; `fromList` opens it from the policy list; `aiCovers` lets AI covers be made;
  * `stored` holds pictures by asset id and `library` covers saved for the organization: { name, composition }; `lettering` answers the lettering endpoint: (body, count) => ({ status, body }), as slowly as it likes;
- * `gate` holds requests back or fails them: { save, upload, cover }, each may return a promise, and `save` a status such as 500;
+ * `gate` holds requests back or fails them: { save, upload, cover }, each may return a promise, and `save` and `cover` a status such as 500;
+ * `gate.save` gets what is sent and the stored document, and `gate.saved` holds back the answer to a save that is stored already;
  * `browser` is one to share, each session in a private window of its own;
  * `url` opens another path and waits for `ready(page)`; `tasks` are the manager's tasks, and starting one makes `document` its draft.
  * Returns the page with the builder open, the saved document (its `state.policy` is what autosave last stored),
@@ -73,10 +74,11 @@ export async function openBuilder({ policy: patch = {}, step = "structure", view
     if (path.startsWith("/api/policycraft/documents/")) {
       const document = created.get(path.split("/").at(-1)) ?? saved;
       if (method === "PATCH") {
-        const status = await gate.save?.();
-        if (status) return json({ error: "Stubbed failure." }, status);
         const body = request.postDataJSON();
+        const status = await gate.save?.(body, document);
+        if (status) return json({ error: "Stubbed failure." }, status);
         Object.assign(document, { state: body.state, title: body.title, lockVersion: document.lockVersion + 1, updatedAt: new Date().toISOString() });
+        await gate.saved?.();
       }
       return json({ document, progress: calculatePolicyProgress(document.state.policy) });
     }
@@ -113,7 +115,10 @@ export async function openBuilder({ policy: patch = {}, step = "structure", view
       return json(answer.body ?? { error: "Stubbed failure." }, answer.status ?? 200).catch(() => undefined);
     }
     // What the route answers when both services do their work, without asking either.
-    if (path === "/api/policycraft/ai-cover" && aiCovers) await gate.cover?.();
+    if (path === "/api/policycraft/ai-cover" && aiCovers) {
+      const status = await gate.cover?.();
+      if (typeof status === "number" && status) return json({ error: "Stubbed failure." }, status);
+    }
     if (path === "/api/policycraft/ai-cover" && aiCovers) return json({ composition: createAICoverComposition(request.postDataJSON().policy, await fixtureArtwork(), fallbackAICoverLayout()) });
     if (path === "/api/policycraft/cover-templates") {
       if (method === "POST") { const body = request.postDataJSON(); const item = { id: `template-${templates.length + 1}`, source: body.composition?.sourceTemplateId === "ai-generated" ? "ai" : "manual", lockVersion: 1, canDelete: true, createdAt: saved.createdAt, updatedAt: saved.createdAt, ...body }; templates.push(item); return json({ id: item.id }, 201); }

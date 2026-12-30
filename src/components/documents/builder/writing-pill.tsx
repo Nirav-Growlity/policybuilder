@@ -25,6 +25,8 @@ interface WritingPillProps {
   total: number;
   /** Something is queued or being written. */
   running: boolean;
+  /** Something is being made that Stop cannot end. */
+  busy?: boolean;
   failed: boolean;
   /** The panel's heading. */
   heading: string;
@@ -49,7 +51,7 @@ function panelPlace(pill: DOMRect): React.CSSProperties {
 }
 
 /** "9 of 14 written": opens a list of what is still to write, each with Retry or Write. */
-export function WritingPill({ written, total, running, failed, heading, groups, onStop, writeAll, doneText }: WritingPillProps) {
+export function WritingPill({ written, total, running, busy = false, failed, heading, groups, onStop, writeAll, doneText }: WritingPillProps) {
   const [open, setOpen] = React.useState(false);
   const [place, setPlace] = React.useState<React.CSSProperties>();
   const wrapper = React.useRef<HTMLDivElement>(null);
@@ -94,7 +96,7 @@ export function WritingPill({ written, total, running, failed, heading, groups, 
 
   if (!total) return null;
   const shown = groups.filter((group) => group.rows.length);
-  const tone = failed ? "error" : running ? "busy" : written === total ? "done" : "idle";
+  const tone = failed ? "error" : running || busy ? "busy" : written === total ? "done" : "idle";
 
   return (
     <div ref={wrapper} className={styles.pillWrap} data-writing-pill>

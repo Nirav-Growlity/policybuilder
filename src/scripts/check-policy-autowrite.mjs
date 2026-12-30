@@ -1,5 +1,6 @@
-// node --import tsx scripts/check-policy-autowrite.mjs [out-dir]   (MODE=start, tasks, hands, run, away, cover, back, leave, fresh, stop, held, says, counts or look runs one part)
+// node --import tsx scripts/check-policy-autowrite.mjs [out-dir]   (MODE=start, tasks, hands, run, away, cover, back, leave, fresh, stop, held, says, counts, look or one of the made… parts runs one part)
 // Creates policies with AI from step 3 and works in the builder while they are written, with every AI answer faked.
+// The made… parts are about the AI cover that comes with a new policy, and count the paid requests for it.
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { initialPolicy } from "../lib/store.ts";
@@ -12,7 +13,9 @@ import { enterCoverEditor, launchBrowser, openBuilder } from "./cover-editor-fix
 import { settleMotion } from "./settle-motion.mjs";
 
 const out = process.argv[2] || "../.scratch/policy-autowrite/shots";
+const coverShots = "../.scratch/cover-at-creation/shots";
 await mkdir(out, { recursive: true });
+await mkdir(coverShots, { recursive: true });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const AREAS = ["Energy use", "Water stewardship", "Waste"];
 const emptyPolicy = (patch = {}) => initializeFocusAreaCatalogFromDefaults({ ...initialPolicy("environmental"), company: { ...initialPolicy("environmental").company, name: "Northstar Manufacturing" }, focusAreas: AREAS, focusAreaSelection: undefined, ...patch });
@@ -100,8 +103,38 @@ async function open(options = {}) {
   const go = (label) => page.locator("[data-rail-item]").filter({ hasText: label }).click();
   const toasts = () => page.locator(".pc-toast").allTextContents();
   const builder = () => page.getByRole("group", { name: "Builder mode" }).waitFor({ timeout: 30_000 });
-  return { ...session, ai, pill, progress, row, list, shot, written, until, go, toasts, builder };
+  /** How many covers were asked for. Each one costs money. */
+  const covers = () => session.requests.filter((entry) => entry.path === "/api/policycraft/ai-cover").length;
+  return { ...session, covers, ai, pill, progress, row, list, shot, written, until, go, toasts, builder };
 }
+
+/** A policy that was just created with AI. Its cover waits for `cover.release()`. */
+async function createWithCover(browser, { plan = () => ({}), status = 0, ...options } = {}) {
+  const held = [];
+  const cover = { sent: [], status, release: () => held.splice(0).forEach((go) => go()) };
+  const session = await open({ browser, url: "/builder?type=environmental&orgId=11", ready: atStep3, aiCovers: true, gate: { cover: async () => { await new Promise((resolve) => held.push(resolve)); return cover.status; } }, ...options });
+  session.context.on("request", (request) => { if (new URL(request.url()).pathname === "/api/policycraft/ai-cover") cover.sent.push(request.postDataJSON().policy); });
+  session.ai.plan = plan;
+  await atStep3(session.page).click();
+  await session.builder();
+  const { page, pill, progress, row, until, covers } = session;
+  const saved = () => session.created.get("created-1").state.policy;
+  const list = async () => { if (!await progress.isVisible()) await pill.click(); await progress.waitFor(); };
+  const coverRow = async (text) => { await list(); await row("AI cover").getByText(text, { exact: true }).waitFor(); };
+  return {
+    ...session, cover, saved, list, coverRow,
+    total: 7 + 2 * saved().focusAreas.filter(Boolean).length,
+    made: () => until(() => covers() === 1 && held.length === 1, "the cover is asked for"),
+    arrived: () => until(() => Boolean(saved().aiCoverComposition), "the cover is saved with the policy"),
+    library: () => session.templates.filter((item) => item.source === "ai").length,
+    mode: async (name) => { await page.keyboard.press("Escape"); await page.getByRole("button", { name, exact: true }).click(); },
+    leave: async () => { await page.keyboard.press("Escape"); await page.getByRole("link", { name: /Workspace/ }).first().click(); await page.waitForFunction(() => !location.pathname.startsWith("/builder"), null, { timeout: 30_000 }); await sleep(300); },
+    /** Within the app, so what the page has in memory stays. */
+    visit: async (id = "created-1") => { await page.evaluate((draft) => window.next.router.push(`/builder?draft=${draft}&orgId=11`), id); await page.waitForFunction((draft) => location.search.includes(draft), id); await session.builder(); await sleep(500); },
+    openCoverSection: async () => { await list(); await row("AI cover").getByRole("button").first().click(); await page.getByRole("heading", { name: "Cover", exact: true }).waitFor(); },
+  };
+}
+const waitsForScope = (id) => id === "scope" ? { hold: true } : {};
 
 const contentOf = (policy) => ({ declaration: policy.declaration, qualitative: policy.qualitative, targets: policy.quantitative.map(({ area, targets }) => [area, targets.map((item) => item.target)]), sdgs: policy.sdgs, roles: policy.responsibilities, monitoring: policy.monitoring, review: policy.reviewMechanism });
 
@@ -109,7 +142,7 @@ const parts = {
   /** New policies: step 3, Create, a failed creation, and everything that must not start any writing. */
   async start(browser) {
     let failCreate = true;
-    const session = await open({ browser, url: "/builder?type=environmental&orgId=11", ready: atStep3, gate: { create: () => failCreate ? 500 : 0 } });
+    const session = await open({ browser, url: "/builder?type=environmental&orgId=11", ready: atStep3, aiCovers: true, gate: { create: () => failCreate ? 500 : 0 } });
     const { page, ai, created, requests, pill, written, until, toasts, builder, errors } = session;
     const posts = () => requests.filter((entry) => entry.method === "POST" && entry.path === "/api/policycraft/documents").length;
     await sleep(600);
@@ -186,6 +219,7 @@ const parts = {
     await builder();
     await sleep(700);
     assert.equal(ai.calls.length, asked, "Back and links start nothing");
+    assert.equal(session.covers(), 1, "one cover for the policy that was created with AI, and none for anything after it");
     return { part: "start", sections, focusAreas: total, errors };
   },
 
@@ -210,7 +244,7 @@ const parts = {
     }
     const organization = { id: 11, code: "NORTH", name: "Northstar Manufacturing", deleted: false, expired: false };
     const task = { id: "t1", title: "Environmental policy", instructions: "", policyType: "environmental", organization, manager: { id: "9", name: "Morgan Manager", email: "morgan@example.test" }, dueDate: "2027-01-30", status: "assigned", version: 1, documentId: null, documentVersion: null, progress: null, available: true, unavailableReason: null, createdAt: "2026-10-01T10:00:00Z", updatedAt: "2026-10-01T10:00:00Z", startedAt: null, completedAt: null };
-    const session = await open({ browser, step: "structure", tasks: [task], url: "/manager/tasks", ready: (page) => page.getByRole("button", { name: /Start task/ }).filter({ visible: true }).first() });
+    const session = await open({ browser, aiCovers: true, step: "structure", tasks: [task], url: "/manager/tasks", ready: (page) => page.getByRole("button", { name: /Start task/ }).filter({ visible: true }).first() });
     const { page, ai, document, written, builder, errors } = session;
     await page.getByRole("button", { name: /Start task/ }).filter({ visible: true }).first().click();
     await atStep3(page).waitFor({ timeout: 30_000 });
@@ -231,6 +265,8 @@ const parts = {
     assert.equal(await atStep3(page).count(), 0);
     await sleep(500);
     assert.equal(ai.calls.length, asked);
+    assert.equal(session.covers(), 1, "one cover for the task");
+    assert.ok(document.state.policy.aiCoverComposition);
     return { part: "tasks", errors: [...first.errors, ...errors] };
   },
 
@@ -287,6 +323,7 @@ const parts = {
     assert.ok(saved().responsibilities.length > 2, "an old draft keeps its default roles");
     assert.equal((await toasts()).filter((text) => /was kept/.test(text)).length <= 1, true);
     assert.ok(await water.count() === 0);
+    assert.equal(session.covers(), 0, "Write all in an old draft makes no cover");
     void row;
     return { part: "hands", errors };
   },
@@ -441,7 +478,7 @@ const parts = {
       const session = await open({ browser, url: NEW, ready: atStep3, ...options });
       session.back = async () => { await session.page.getByRole("button", { name: "Back to policy type" }).click(); await session.page.getByText("Step 2 of 3: Select Policy").waitFor(); };
       session.posts = () => session.requests.filter((entry) => entry.method === "POST" && entry.path === "/api/policycraft/documents").length;
-      session.end = async () => { errors.push(...session.errors); await session.close(); };
+      session.end = async () => { assert.equal(session.covers(), 0, "no cover without Create"); errors.push(...session.errors); await session.close(); };
       return session;
     };
     // The server is slow to create the draft.
@@ -559,6 +596,7 @@ const parts = {
       await sleep(800);
       assert.equal(ai.calls.length, 0, `task, ${how}: nothing is written`);
       assert.equal(document.state.policy.responsibilities.length, roles, `task, ${how}: the default roles stay`);
+      assert.equal(session.covers(), 0, `task, ${how}: no cover`);
       errors.push(...session.errors);
       await session.close();
     }
@@ -583,6 +621,7 @@ const parts = {
       assert.equal(new URL(page.url()).searchParams.get("draft"), null, `${how}: the policy does not open`);
       if (how === "logo") assert.equal(new URL(page.url()).pathname, "/");
       assert.equal(ai.calls.length, 0, `${how}: and is not written`);
+      assert.equal(session.covers(), 0, `${how}: and gets no cover`);
       errors.push(...session.errors);
       await session.close();
     }
@@ -873,6 +912,379 @@ const parts = {
     await until(async () => await number(chip) === 100, "the task shows the same number");
     assert.equal(calculatePolicyProgress(document.state.policy).percentage, 100);
     return { part: "counts", errors };
+  },
+
+  /** The cover waits for declaration and scope. The preview and a download wait for it, and it is no section. */
+  async madeReview(browser) {
+    const session = await createWithCover(browser, { plan: waitsForScope });
+    const { page, ai, cover, covers, saved, coverRow, row, written, total, pill, progress, until, toasts, errors } = session;
+    await coverRow("Queued");
+    await until(() => Boolean(saved().declaration.declaration) && Boolean(saved().monitoring), "the other sections arrive");
+    assert.equal(covers(), 0, "not before the scope is there");
+    // Review & export, opened before its turn, waits for it instead of asking for its own.
+    await session.mode("Review & export");
+    await sleep(600);
+    assert.equal(covers(), 0);
+    await session.mode("Write");
+    ai.plan = () => ({});
+    ai.releaseAll();
+    await session.made();
+    assert.equal(cover.sent[0].declaration.scope, saved().declaration.scope || (await until(() => Boolean(saved().declaration.scope), "saved"), saved().declaration.scope));
+    assert.ok(cover.sent[0].declaration.declaration && cover.sent[0].declaration.scope, "it is based on both");
+    await written(total, total);
+    await coverRow("Making…");
+    await progress.getByText("Every section is written").waitFor();
+    assert.equal(await progress.getByRole("button", { name: "Stop", exact: true }).count(), 0, "there is nothing left to stop");
+    await session.mode("Review & export");
+    await page.getByRole("button", { name: "Download PDF" }).click();
+    await sleep(800);
+    assert.equal(covers(), 1, "the preview and the download wait for the same one");
+    cover.release();
+    await session.arrived();
+    await until(async () => (await toasts()).some((text) => /PDF export failed/.test(text)), "the stubbed download runs after it");
+    await page.getByText("Your AI cover is ready.").waitFor();
+    await until(() => session.library() > 0, "kept in the library");
+    await pill.click();
+    await progress.waitFor();
+    assert.equal(await row("AI cover").count(), 0);
+    // A reload and another visit ask for nothing.
+    await sleep(1200);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await session.builder();
+    await session.mode("Write");
+    await session.mode("Review & export");
+    await sleep(1200);
+    assert.equal(covers(), 1);
+    assert.equal(session.library(), 1, "kept once");
+    assert.equal(saved().activeCoverVariant, "ai");
+    await session.close();
+    return { part: "madeReview", covers: covers(), errors };
+  },
+
+  /** The user in Design meanwhile: the button, the standard cover and the editor, before its turn and while it is made. */
+  async madeDesign(browser) {
+    const errors = [];
+    const counted = {};
+    const standard = (page) => page.getByRole("button", { name: "Standard", exact: true }).or(page.getByRole("radio", { name: "Standard", exact: true })).first();
+    const actions = {
+      button: async ({ page }) => { await page.getByRole("button", { name: "Generate AI cover" }).click(); },
+      standard: async ({ page }) => { await standard(page).click(); },
+      editor: async ({ page }) => { await page.getByRole("button", { name: "Edit this cover" }).click(); await page.locator("[data-cover-editor]").waitFor(); },
+    };
+    await Promise.all(Object.entries(actions).map(async ([name, act]) => { for (const when of ["before", "during"]) {
+      const session = await createWithCover(browser, { plan: when === "before" ? waitsForScope : () => ({}) });
+      const { page, ai, cover, covers, saved, row, until } = session;
+      if (when === "during") await session.made();
+      await session.openCoverSection();
+      if (name === "button" && when === "during") assert.ok(await page.getByRole("button", { name: "Generating…" }).isDisabled(), "the button waits for the one being made");
+      else await act(session);
+      if (when === "before") {
+        if (name !== "button") { await sleep(300); if (name === "standard") { await session.list(); assert.equal(await row("AI cover").count(), 0, "it left the run"); } }
+        ai.plan = () => ({});
+        ai.releaseAll();
+        await until(() => Boolean(saved().declaration.scope), "the scope is written");
+        await sleep(700);
+      }
+      const expected = when === "before" && name !== "button" ? 0 : 1;
+      assert.equal(covers(), expected, `${name}, ${when}`);
+      cover.release();
+      if (expected) {
+        await session.arrived();
+        await until(() => session.library() === 1, `${name}, ${when}: kept once`);
+        assert.equal(saved().activeCoverVariant === "ai", name === "button", `${name}, ${when}: the user's choice stays`);
+      }
+      await sleep(500);
+      assert.equal(covers(), expected);
+      assert.equal(session.library(), expected);
+      counted[`${name}, ${when}`] = covers();
+      errors.push(...session.errors);
+      await session.close();
+    } }));
+    return { part: "madeDesign", covers: counted, errors };
+  },
+
+  /** Stop before its turn pays for nothing. Stop while it is made keeps what is paid for. */
+  async madeStop(browser) {
+    const early = await createWithCover(browser, { plan: () => ({ hold: true }) });
+    await early.coverRow("Queued");
+    await early.progress.getByRole("button", { name: "Stop", exact: true }).click();
+    await early.coverRow("Not started");
+    early.ai.plan = () => ({});
+    early.ai.releaseAll();
+    await sleep(1200);
+    await early.progress.getByRole("button", { name: /^Write all/ }).click();
+    await early.written(early.total, early.total);
+    await sleep(500);
+    assert.equal(early.covers(), 0, "Stop, and writing on, make no cover");
+    await early.row("AI cover").getByRole("button", { name: "Write" }).dblclick();
+    await early.made();
+    early.cover.release();
+    await early.arrived();
+    assert.equal(early.covers(), 1, "its own button does, once");
+    await early.close();
+
+    const late = await createWithCover(browser, { plan: (id) => id === "scope" || id === "declaration" ? {} : { hold: true } });
+    await late.made();
+    await late.coverRow("Making…");
+    await late.progress.getByRole("button", { name: "Stop", exact: true }).click();
+    await late.coverRow("Finishing…");
+    await late.progress.getByRole("button", { name: /^Write all/ }).waitFor();
+    late.cover.release();
+    await late.arrived();
+    await late.row("AI cover").waitFor({ state: "detached" });
+    await late.until(() => late.library() === 1, "kept in the library");
+    assert.equal(late.covers(), 1);
+    await late.close();
+    return { part: "madeStop", covers: { early: early.covers(), late: late.covers() }, errors: [...early.errors, ...late.errors] };
+  },
+
+  /** Leaving before its turn pays for nothing. Leaving while it is made keeps it in the library, with the message. */
+  async madeLeave(browser) {
+    const counted = [];
+    const errors = [];
+    for (const when of ["before", "during"]) {
+      const session = await createWithCover(browser, { plan: when === "before" ? waitsForScope : () => ({}) });
+      const { page, ai, cover, covers, until, toasts, saved } = session;
+      if (when === "during") { await session.made(); await session.written(session.total, session.total); } else await session.coverRow("Queued");
+      await page.keyboard.press("Escape");
+      await page.getByRole("link", { name: /Workspace/ }).first().click();
+      await page.waitForFunction(() => !location.pathname.startsWith("/builder"), null, { timeout: 30_000 });
+      ai.releaseAll();
+      cover.release();
+      if (when === "during") {
+        await until(async () => (await toasts()).some((text) => /The new cover for .* is ready\. You left that policy/.test(text)), "the message");
+        assert.equal(session.library(), 1);
+        assert.equal(saved().aiCoverComposition, undefined);
+      }
+      await page.evaluate(() => window.next.router.push("/builder?draft=created-1&orgId=11"));
+      await session.builder();
+      await sleep(1000);
+      assert.equal(covers(), when === "during" ? 1 : 0, "coming back starts nothing");
+      counted.push(covers());
+      errors.push(...session.errors);
+      await session.close();
+    }
+    return { part: "madeLeave", covers: { before: counted[0], during: counted[1] }, errors };
+  },
+
+  /** Leaving while the cover is made and coming back: that cover is used, in its own policy only, and a chosen one stays. */
+  async madeBack(browser) {
+    const errors = [];
+    const counted = {};
+    const leftMessage = async ({ toasts }) => (await toasts()).filter((text) => /You left that policy/.test(text)).length;
+    const cases = {
+      beforeReview: async (session) => {
+        await session.visit();
+        await session.mode("Review & export");
+        await sleep(1200);
+        assert.equal(session.covers(), 1, "it waits for the first one");
+        session.cover.release();
+        await session.arrived();
+        await session.page.getByText("Your AI cover is ready.").waitFor();
+        assert.equal(await leftMessage(session), 0);
+        assert.equal(session.saved().activeCoverVariant, "ai");
+        return 1;
+      },
+      beforeWrite: async (session) => {
+        await session.visit();
+        session.cover.release();
+        await session.arrived();
+        assert.equal(await leftMessage(session), 0);
+        await session.mode("Review & export");
+        await session.page.getByText("This document uses the AI cover.").waitFor();
+        return 1;
+      },
+      after: async (session) => {
+        session.cover.release();
+        await session.until(async () => await leftMessage(session) === 1, "the message");
+        await session.visit();
+        assert.equal(session.saved().aiCoverComposition, undefined, "nothing was written while it was closed");
+        await session.mode("Review & export");
+        await session.arrived();
+        await session.page.getByText("Your AI cover is ready.").waitFor();
+        assert.equal(session.saved().activeCoverVariant, "ai");
+        return 1;
+      },
+      standard: async (session) => {
+        const { page } = session;
+        await session.visit();
+        await session.mode("Design");
+        await page.getByRole("button", { name: /^Cover\b/ }).or(page.getByRole("tab", { name: /^Cover\b/ })).first().click();
+        await page.getByRole("button", { name: "Standard", exact: true }).or(page.getByRole("radio", { name: "Standard", exact: true })).first().click();
+        await session.until(() => session.saved().coverChosen, "the choice is saved");
+        session.cover.release();
+        await session.until(() => session.library() === 1, "kept in the library");
+        await session.mode("Review & export");
+        await page.getByText("This document uses the standard cover.").waitFor();
+        await sleep(1200);
+        assert.notEqual(session.saved().activeCoverVariant, "ai");
+        return 1;
+      },
+      otherPolicy: async (session) => {
+        const other = () => session.document.state.policy.aiCoverComposition;
+        await session.visit("cover-fixture");
+        session.cover.release();
+        await session.until(async () => await leftMessage(session) === 1, "the message");
+        await sleep(1200);
+        assert.equal(other(), undefined, "it does not land in the other policy");
+        await session.mode("Review & export");
+        await session.until(() => session.covers() === 2, "the other policy asks for its own");
+        await sleep(200);
+        session.cover.release();
+        await session.until(() => Boolean(other()), "and gets it");
+        await sleep(300);
+        await session.leave();
+        await session.visit();
+        await session.mode("Review & export");
+        await session.arrived();
+        assert.notEqual(session.saved().aiCoverComposition.background.assetId, other().background.assetId);
+        return 2;
+      },
+    };
+    await Promise.all(Object.entries(cases).map(async ([name, act]) => {
+      const session = await createWithCover(browser);
+      await session.made();
+      await session.written(session.total, session.total);
+      await session.leave();
+      const expected = await act(session);
+      await sleep(700);
+      assert.equal(session.covers(), expected, name);
+      assert.equal(session.library(), expected, `${name}: kept once`);
+      counted[name] = session.covers();
+      errors.push(...session.errors);
+      await session.close();
+    }));
+    return { part: "madeBack", covers: counted, errors };
+  },
+
+  /** A tab whose policy was saved by another one since pays for nothing. Its own save that is still on its way is no other tab. */
+  async madeOutdated(browser) {
+    const refuse = (sent, stored) => sent.lockVersion === stored.lockVersion ? 0 : 409;
+    const session = await open({ browser, aiCovers: true, gate: { save: refuse } });
+    const { page, context, document, covers, until, errors } = session;
+    const tab = await context.newPage();
+    tab.on("pageerror", (error) => errors.push(error.message));
+    await tab.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await tab.getByRole("group", { name: "Builder mode" }).waitFor({ timeout: 30_000 });
+    await page.locator("textarea").first().fill("Changed in the first tab.");
+    await until(() => document.lockVersion > 1, "saved by the first tab");
+    await tab.getByRole("button", { name: "Review & export", exact: true }).click();
+    const alert = tab.getByRole("alert").filter({ hasText: "This policy changed in another window. Reload it before continuing." }).filter({ has: tab.getByRole("button", { name: "Retry" }) });
+    await alert.waitFor();
+    await alert.getByRole("button", { name: "Retry" }).click();
+    await sleep(1000);
+    await alert.waitFor();
+    assert.equal(covers(), 0, "the outdated tab pays for nothing");
+    const outdated = covers();
+    await session.close();
+
+    let answer;
+    const held = new Promise((resolve) => { answer = resolve; });
+    const own = await open({ browser, aiCovers: true, gate: { save: refuse, saved: () => held } });
+    await own.page.locator("textarea").first().fill("Changed a moment ago.");
+    await own.until(() => own.document.lockVersion > 1, "stored, without an answer yet");
+    await own.page.getByRole("button", { name: "Review & export", exact: true }).click();
+    await sleep(1000);
+    assert.equal(own.covers(), 0, "it waits for the answer");
+    answer();
+    await own.until(() => Boolean(own.document.state.policy.aiCoverComposition), "the cover is made and saved");
+    assert.equal(own.covers(), 1);
+    assert.deepEqual(await own.toasts(), []);
+    await own.close();
+    return { part: "madeOutdated", covers: { outdated, ownSave: own.covers() }, errors: [...errors, ...own.errors] };
+  },
+
+  /** The same policy in a second tab, also on Review & export while the first one makes the cover. */
+  async madeTabs(browser) {
+    const session = await createWithCover(browser);
+    const { page, context, cover, covers, errors } = session;
+    await session.made();
+    await session.written(session.total, session.total);
+    await sleep(1200);
+    const tab = await context.newPage();
+    tab.on("pageerror", (error) => errors.push(error.message));
+    await tab.goto(page.url(), { waitUntil: "domcontentloaded" });
+    await tab.getByRole("group", { name: "Builder mode" }).waitFor({ timeout: 30_000 });
+    await sleep(700);
+    assert.equal(covers(), 1, "opening it starts nothing");
+    await tab.getByRole("button", { name: "Review & export", exact: true }).click();
+    await sleep(1500);
+    assert.equal(covers(), 1, "the second tab waits for the first");
+    cover.release();
+    await session.arrived();
+    await tab.getByText(/Your AI cover is ready|This document uses the AI cover/).waitFor({ timeout: 20_000 });
+    await sleep(700);
+    assert.equal(covers(), 1, "and uses that cover");
+    assert.equal(session.library(), 1);
+    await session.close();
+    return { part: "madeTabs", covers: covers(), errors };
+  },
+
+  /** A cover that fails: its row says so, the sections go on, and a missing key is said once. */
+  async madeFail(browser) {
+    const session = await createWithCover(browser, { status: 502, plan: (id) => id === "review" ? { hold: true } : {} });
+    const { page, ai, cover, covers, written, total, coverRow, row, toasts, errors } = session;
+    await session.made();
+    cover.release();
+    await coverRow("Not written");
+    ai.releaseAll();
+    await written(total, total);
+    await sleep(800);
+    assert.equal(covers(), 1, "no second try by itself");
+    assert.deepEqual(await toasts(), []);
+    cover.status = 503;
+    await row("AI cover").getByRole("button", { name: "Retry" }).click();
+    await session.until(() => covers() === 2, "Retry asks again");
+    await sleep(200);
+    cover.release();
+    await coverRow("Not written");
+    await session.until(async () => (await toasts()).length === 1, "one message");
+    assert.match((await toasts())[0], /AI covers are not available yet/);
+    cover.status = 0;
+    await row("AI cover").getByRole("button", { name: "Retry" }).click();
+    await session.until(() => covers() === 3, "Retry asks again");
+    await sleep(200);
+    cover.release();
+    await session.arrived();
+    await page.context().close();
+
+    // Neither service has a key.
+    const none = await createWithCover(browser, { status: 503, plan: () => ({ status: 503, delay: 100 }) });
+    await none.made();
+    none.cover.release();
+    await none.coverRow("Not written");
+    await sleep(500);
+    const said = await none.toasts();
+    assert.equal(said.length, 1);
+    assert.match(said[0], /AI writing is not available yet/);
+    await none.close();
+    return { part: "madeFail", covers: { retriedTwice: covers(), noKeys: none.covers() }, errors: [...errors, ...none.errors] };
+  },
+
+  /** Pictures of the list with the cover in it. */
+  async madeLook(browser) {
+    const errors = [];
+    const results = await Promise.all(["light", "dark"].map(async (theme) => {
+      const session = await createWithCover(browser, { theme, plan: (id) => ["preface", "declaration", "scope"].includes(id) ? {} : { hold: true } });
+      const { page, progress, coverRow } = session;
+      await session.made();
+      const seen = [];
+      for (const width of [1440, 390]) {
+        await page.keyboard.press("Escape");
+        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+        await sleep(300);
+        await coverRow("Making…");
+        await settleMotion(page, { timeout: 1500 });
+        await page.screenshot({ path: `${coverShots}/pill-${width}-${theme}.png` });
+        const box = await progress.boundingBox();
+        seen.push({ width, theme, panelFits: box.x >= 0 && box.x + box.width <= width, ...await measure(page, '[role="dialog"] *, button[aria-haspopup="dialog"] *') });
+      }
+      errors.push(...session.errors);
+      await session.close();
+      return seen;
+    }));
+    for (const item of results.flat()) assert.ok(item.panelFits && item.pageFits && item.worst.ratio >= 4.5, JSON.stringify(item));
+    return { part: "madeLook", looks: results.flat(), errors };
   },
 };
 

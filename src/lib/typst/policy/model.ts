@@ -48,7 +48,7 @@ export type TypstCoverText = {
   offset: number;
   /** Text of covers that are not authored is cut off at its box, as it always was. */
   clip: boolean;
-  /** AI covers draw a thin dark outline behind light titles, as the Word export does. */
+  /** The thin dark edge behind the letters of AI covers from before the editor. */
   outline: boolean;
   /** Font of the characters `font` lacks. Set when the text has such characters. */
   fallback?: string;
@@ -115,7 +115,8 @@ export type PolicyTypstModel = {
   typography: { body: string; heading: string; headingSize: number; subheadingSize: number; paragraphSize: number; lineSpacing: number };
   cover:
     | { kind: "standard"; brand: Brand; title: string; details: string[]; feature: { image: string; focal: { x: number; y: number }; treatment: string } | null }
-    | { kind: "composition"; runs: TypstCoverRun[] };
+    /** `border`: print the policy's page border over the cover. Covers from before the editor have always hidden it. */
+    | { kind: "composition"; runs: TypstCoverRun[]; border: boolean };
   toc: { marker: Marker; entries: { id: string; marker: string; title: string }[] } | null;
   sectionFeature: { image: string; focal: { x: number; y: number } } | null;
   sections: TypstSection[];
@@ -195,7 +196,7 @@ function coverText(policy: Policy, composition: CoverComposition, element: Cover
     lines: layout.lines, font: typstFontFamily(presentation.fontFamily, bodyFont), size: presentation.fontSize,
     color: presentation.color, bold: presentation.bold, italic: element.italic, underline: element.underline,
     align: element.align, lineHeight: element.lineHeight, letterSpacing: presentation.letterSpacing,
-    outline: Boolean(presentation.textShadow) && !composition.authored,
+    outline: presentation.edge,
     ...(composition.authored ? coverLettering(element, layout) : {}),
   };
 }
@@ -417,7 +418,7 @@ export async function preparePolicyTypstRender(savedPolicy: Policy, authorApprov
         outline: null,
       };
     }));
-    cover = { kind: "composition", runs };
+    cover = { kind: "composition", runs, border: Boolean(composition.authored) && composition.pageBorder !== false };
   } else {
     const featureSource = model.featureImage?.placement === "cover" ? await loadImage(model.featureImage.dataUrl) : null;
     const feature = featureSource && model.featureImage

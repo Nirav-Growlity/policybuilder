@@ -87,7 +87,7 @@ export function PolicySetupScreen({ back, onEditCompany, onChooseContext, onRemo
       <div className="sticky bottom-0 z-10 border-t border-[var(--pc-divider)] bg-[var(--pc-panel)]">
         <div className="mx-auto flex w-full max-w-5xl flex-col gap-3 px-4 py-3 sm:px-6 md:flex-row md:items-center md:justify-between">
           <p role="status" aria-live="polite" className={`text-[13.5px] leading-[1.5] ${status?.tone === "error" ? "font-medium text-[var(--pc-error)]" : "text-[var(--color-ink-2)]"}`}>
-            {status?.text ?? "AI writes a first draft of every section. You can change anything."}
+            {status?.text ?? "AI writes a first draft of every section and makes a cover. You can change anything."}
           </p>
           <div className="flex shrink-0 flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <Button variant="secondary" size="md" loading={starting === "empty"} disabled={starting !== null} onClick={() => onStart("empty")}>Start with empty sections</Button>
