@@ -6,6 +6,7 @@ import type { CoverComposition, ImportedPolicyContext, Policy, PolicyType, StepI
 import { FOCUS_AREAS_DEFAULT, RESPONSIBILITIES_DEFAULT } from "./constants";
 import { normalizePolicyQuantitative } from "./quantitative";
 import { getWorkflowSteps, normalizePolicyStructure } from "./sections";
+import { newPolicySections } from "./section-order";
 import { normalizePolicyCovers } from "./cover-composition";
 import { initializeFocusAreaCatalogFromDefaults } from "./focus-area-catalog";
 import { normalizePolicyRevisionHistory } from "./revision-history";
@@ -139,6 +140,7 @@ export const useBuilder = create<BuilderState>()(
         const newPolicy = initialPolicy(type);
         const policy = normalizePolicyRevisionHistory(initializeFocusAreaCatalogFromDefaults({
           ...newPolicy,
+          sections: newPolicySections(newPolicy.sections),
           company: {
             ...newPolicy.company,
             ...currentCompany,

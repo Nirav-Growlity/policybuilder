@@ -20,7 +20,6 @@ const markerTransition = { duration: 0.2, ease: "easeOut" as const };
 /** The policy sections each writing step fills; Document structure arranges them and has none. */
 const STEP_SECTIONS: Partial<Record<StepId, PolicySection["kind"][]>> = {
   declaration: ["preface", "declaration", "scope", "definitions"],
-  focus: ["focus"],
   qualitative: ["qualitative"],
   quantitative: ["quantitative"],
   sdg: ["sdg"],
@@ -62,7 +61,9 @@ export function usePolicyStepStates(steps: StepDef[]) {
     for (const step of steps) {
       const kinds = STEP_SECTIONS[step.id];
       const owned = kinds ? progress.sections.filter((section) => kinds.includes(section.kind)) : [];
-      const written = !kinds || (owned.length > 0 && owned.every((section) => section.filled));
+      // The areas are chosen in their step also while the section that lists them is hidden.
+      const written = step.id === "focus" ? policy.focusAreas.some((area) => area.trim())
+        : !kinds || (owned.length > 0 && owned.every((section) => section.filled));
       states.set(step.id, { state: writing.has(step.id) ? "busy" : written ? "written" : "empty", detail: stepDetail(policy, step.id, sections) });
     }
     return { states, progress };

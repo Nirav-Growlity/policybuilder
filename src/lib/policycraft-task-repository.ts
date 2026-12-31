@@ -16,6 +16,7 @@ import { alignGeneratedDraftTitle, nextUniqueDraftTitle } from "./policycraft-dr
 import { applyCompanyMaster } from "./policycraft-mapping";
 import { getCompanyMasterFromRegistry, policyCraftOrganizationLookupSql } from "./policycraft-organization-repository";
 import { initialPolicy } from "./initial-policy";
+import { newPolicySections } from "./section-order";
 import { calculatePolicyProgress } from "./policycraft-progress";
 import type { PolicyType } from "./types";
 
@@ -547,9 +548,10 @@ export async function startPolicyCraftTask(taskId: string, managerId: number): P
       } else {
         documentId = randomUUID();
         const company = await getCompanyMasterFromRegistry(task.org_id, connection);
+        const newPolicy = initialPolicy(task.policy_type);
         const documentState: PolicyCraftDocumentState = {
           step: "structure",
-          policy: applyCompanyMaster(initialPolicy(task.policy_type), company),
+          policy: applyCompanyMaster({ ...newPolicy, sections: newPolicySections(newPolicy.sections) }, company),
           importedPolicy: null,
         };
         const [existing] = await connection.execute<(RowDataPacket & { title: string })[]>(
