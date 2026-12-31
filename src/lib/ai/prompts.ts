@@ -58,23 +58,10 @@ export interface AIResponse {
   source: "mock" | "claude";
 }
 
-export function parseRequestedCount(prompt?: string): number | null {
-  if (!prompt) return null;
-  const lower = prompt.toLowerCase();
-  const digitMatch = lower.match(/\b([1-9])\b/);
-  if (digitMatch) return parseInt(digitMatch[1], 10);
+/** Long enough for a detailed brief. The text field stops here too, so nothing is cut unseen. */
+export const MAX_INSTRUCTION_CHARS = 4_000;
 
-  const wordMap: Record<string, number> = {
-    one: 1,
-    single: 1,
-    two: 2,
-    double: 2,
-    three: 3,
-    four: 4,
-    five: 5,
-  };
-  for (const [word, num] of Object.entries(wordMap)) {
-    if (new RegExp(`\\b${word}\\b`).test(lower)) return num;
-  }
-  return null;
+/** The user's own words from a request body, or undefined when there are none. */
+export function parseInstruction(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim().slice(0, MAX_INSTRUCTION_CHARS) || undefined : undefined;
 }

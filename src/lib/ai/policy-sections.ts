@@ -3,7 +3,8 @@ import { initialPolicy } from "../initial-policy";
 import { alignTargetYears, normalizeQuantitativeTarget, REPORTING_FREQUENCY, syncQuantitativeAreas, TARGET_PERIOD } from "../quantitative";
 import { getEnabledSections, getSection, sectionHasContent } from "../sections";
 import type { Policy, QuantitativeTarget, StepId } from "../types";
-import { parseRequestedCount, type AIContext, type AIResponse } from "./prompts";
+import type { AIContext, AIResponse } from "./prompts";
+import { parseRequestedCount } from "./requested-count";
 import { FIELD_BREAK, ITEM_BREAK } from "./use-generation-streams";
 
 /**

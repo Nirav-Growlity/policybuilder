@@ -7,7 +7,7 @@ import { clsx } from "clsx";
 import { AnimatePresence, motion } from "motion/react";
 import { Textarea } from "./input";
 import { useApplicationSurface } from "./application-surface";
-import type { AIEditAction } from "@/lib/ai/prompts";
+import { MAX_INSTRUCTION_CHARS, type AIEditAction } from "@/lib/ai/prompts";
 import styles from "./ai-action-button.module.css";
 
 interface AIActionButtonProps {
@@ -307,6 +307,7 @@ export function AIActionButton({
                         autoFocus
                         aria-label={editing ? "Custom instruction" : "Custom generation instructions"}
                         rows={editing ? 3 : 4}
+                        maxLength={MAX_INSTRUCTION_CHARS}
                         value={customPrompt}
                         onChange={(e) => setCustomPrompt(e.target.value)}
                         placeholder={editing ? `e.g. Make ${collection ? `these ${collection}` : `this ${subject}`} more specific to our operations` : placeholder}

@@ -57,6 +57,7 @@ test("an edit request names every row, and the reply rules depend on the action"
   const change = rowEditPrompt({ ...topic, kind: "quantitative", edit: custom("Put the water target first"), rows });
   assert.match(change, /Change only what the instruction asks for/);
   assert.match(change, /Put the water target first/);
+  assert.match(change, /add exactly that many and keep the rows above/);
   assert.match(change, /YEAR RULES/);
   assert.match(change, /"removed": \[\]/);
   assert.doesNotMatch(change, /exactly one row for every row/);

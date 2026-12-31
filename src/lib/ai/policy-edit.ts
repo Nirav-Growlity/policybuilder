@@ -1,4 +1,4 @@
-import type { AIBlockFormat, AIContext, AIEdit, AIRequestType, AIResponse } from "./prompts";
+import { parseInstruction, type AIBlockFormat, type AIEdit, type AIRequestType } from "./prompts";
 
 /** Request types whose existing text the AI edit menu can change. */
 export const EDITABLE_TEXT_TYPES = ["preface", "declaration", "scope", "monitoring", "review", "definitions", "custom-block"] as const satisfies readonly AIRequestType[];
@@ -42,13 +42,13 @@ export function editSourceText(existing: unknown): string {
 
 const EDIT_ACTIONS = ["improve", "shorten", "grammar", "rewrite", "custom"] as const satisfies readonly AIEdit["action"][];
 
-/** Validates an edit from a request body. Instructions are capped so one field cannot flood the prompt. */
+/** Validates an edit from a request body. */
 export function parseEdit(value: unknown): AIEdit | null {
   if (!value || typeof value !== "object") return null;
   const { action, instruction } = value as { action?: unknown; instruction?: unknown };
   if (!(EDIT_ACTIONS as readonly unknown[]).includes(action)) return null;
   if (instruction !== undefined && typeof instruction !== "string") return null;
-  const trimmed = instruction?.trim().slice(0, 1_000);
+  const trimmed = parseInstruction(instruction);
   return { action: action as AIEdit["action"], ...(trimmed ? { instruction: trimmed } : {}) };
 }
 
@@ -81,5 +81,9 @@ export function editDirective(edit: AIEdit, current: string): string {
 
 /** The shared middle of every edit prompt: the current text, then the edit. */
 export function editPromptBody(edit: AIEdit, label: string, current: string) {
-  return `CURRENT ${label.toUpperCase()}:\n"""\n${current}\n"""\n\nEDIT: ${editDirective(edit, current)}\nReturn only the edited ${label}. Do not add new points beside it.`;
+  // The user may ask for more: "add a paragraph on water" needs new points.
+  const scope = edit.action === "custom" && edit.instruction
+    ? `Return the whole ${label} as it reads after the edit. Add, drop or move points where the instruction asks for it. Keep every other sentence as it is.`
+    : `Return only the edited ${label}. Do not add new points beside it.`;
+  return `CURRENT ${label.toUpperCase()}:\n"""\n${current}\n"""\n\nEDIT: ${editDirective(edit, current)}\n${scope}`;
 }

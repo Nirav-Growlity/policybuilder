@@ -5,12 +5,40 @@ import type { AIEdit } from "./prompts";
 
 /** Pure prompt wording for /api/ai, kept out of the route so tests can read it. */
 
+/*
+ * A custom prompt is called the USER DIRECTIVE in every prompt. It decides what is written; the company details, the
+ * reference policies and an imported policy are sent along as background.
+ */
+
+/** Takes the place of "match the reference policies" when the user gave a directive. */
+export const DIRECTIVE_SYSTEM_RULES = `The user gave a directive for this request. It decides what you write: the subject, what to include and what to leave out, the length, the structure and the tone. Somebody who reads only the directive and your answer must see that the answer is what was asked for.
+The company details and the reference policies are background. Take the company's facts, the terminology and the register of a formal policy from them, and only where they serve the directive. Where they differ from the directive, follow the directive. Do not add the points this section usually has when the directive asks for something else. Do not state facts about the company that neither the directive nor the context gives, and never copy facts or targets of other companies from the reference policies. When the request edits existing text, make the change the directive asks for and keep every sentence it does not touch.`;
+
+export const DIRECTIVE_CONTEXT_NOTE = "BACKGROUND ONLY. The user directive in the request decides what is written; nothing below overrides it.";
+
+/** Opens the request, so the task that follows is read in its light. */
+export function directiveLead(directive: string): string {
+  return `HIGHEST PRIORITY USER DIRECTIVE: "${directive}"\n\nTASK, to be carried out as the user directive says: `;
+}
+
+/** Closes the request. `area` is the topic being written; `fixed` names the rules the document itself needs. */
+export function directiveRules({ area, fixed }: { area?: string; fixed?: string } = {}): string {
+  return [
+    "HOW TO FOLLOW THE USER DIRECTIVE:",
+    "- Write what it asks for. Everything in your answer must serve it.",
+    "- It outranks the reference policies, any imported policy, the template guidance and the usual subject, length, tone, tense and structure of this section.",
+    area ? `- If it names a subject outside "${area}", write about the subject it names.` : "",
+    `- Only the return format${fixed ? ` and ${fixed} stay` : " stays"} as described here.`,
+  ].filter(Boolean).join("\n");
+}
+
 /** Qualitative objectives read as statements of what the company does now. */
 export const PRESENT_TENSE_RULE = `TENSE: Write every objective in the simple present tense: "We conduct…", "SOLEX ensures…". Never use will, shall or "is going to", including in later clauses ("and will explore" becomes "and explores"). This overrides the tense of the reference policies, the imported policy and any existing content, which often use "will".`;
 
-/** An edit that only fixes grammar keeps the wording it is given, so it is the one edit the rule skips. */
-export function qualitativeToneRule(edit?: Pick<AIEdit, "action">): string {
-  return edit?.action === "grammar" ? "" : `\n${PRESENT_TENSE_RULE}`;
+/** An edit that only fixes grammar keeps the wording it is given, so it is the one edit the rule skips. The user's own instruction may ask for another tense. */
+export function qualitativeToneRule(edit?: AIEdit): string {
+  if (edit?.action === "grammar") return "";
+  return `\n${PRESENT_TENSE_RULE}${edit?.action === "custom" && edit.instruction ? " If the user's instruction asks for another tense, use that one." : ""}`;
 }
 
 export function sdgPromptRule(policyType: PolicyType): { rule: string; example: string } {

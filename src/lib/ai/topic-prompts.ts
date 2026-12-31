@@ -1,6 +1,6 @@
 import type { PolicyType, QuantitativeTarget } from "../types";
 import { editDirective, shortenLimit } from "./policy-edit";
-import { focusTopicGuidance, qualitativeToneRule } from "./prompt-rules";
+import { directiveLead, directiveRules, focusTopicGuidance, qualitativeToneRule } from "./prompt-rules";
 import type { AIEdit } from "./prompts";
 
 /** Prompts for the rows of one topic: filling a single empty row, and editing every written row together. */
@@ -19,6 +19,9 @@ interface TopicPrompt {
   /** The JSON shape of one target. */
   targetShape: string;
 }
+
+/** What a target keeps whatever the user asks for: the table has a year menu, and one sentence per row. */
+export const QUANTITATIVE_FIXED = "the years that can be chosen and one measurable sentence for each target";
 
 const NOUNS = { qualitative: "objective", quantitative: "target" } as const;
 
@@ -53,10 +56,10 @@ export function oneRowPrompt({ kind, policyType, area, subject, quantitativeRule
   const noun = NOUNS[kind];
   const rules = kind === "qualitative" ? qualitativeToneRule() : `\n${quantitativeRules}`;
   return [
-    `Write exactly ONE ${kind} ${noun} for "${area}" in ${subject}.${rules}${focusTopicGuidance(policyType, area, kind)}`,
+    `${instruction ? directiveLead(instruction) : ""}Write exactly ONE ${kind} ${noun} for "${area}" in ${subject}.${rules}${focusTopicGuidance(policyType, area, kind)}`,
     others.length ? `\nOTHER ${noun.toUpperCase()}S ALREADY IN THIS TOPIC:\n${JSON.stringify(others)}\nCover a different point. Do not repeat, rephrase or edit any of them.` : "",
-    settings ? `\nThe user has set this row to ${JSON.stringify(settings)}. Use these values unless the user directive below asks for others.` : "",
-    instruction ? `\nHIGHEST PRIORITY USER DIRECTIVE: "${instruction}". Follow it for content and tone.` : "",
+    settings ? `\nThe user has set this row to ${JSON.stringify(settings)}. Use these values unless the user directive asks for others.` : "",
+    instruction ? `\n${directiveRules({ area, fixed: kind === "quantitative" ? QUANTITATIVE_FIXED : undefined })}` : "",
     `\nThis fills a single row, so return one ${noun} even if the directive or the guidance above mentions several.`,
     `Return JSON with exactly one ${noun}: ${kind === "qualitative" ? '{"objectives": ["..."]}' : `{"targets": [${targetShape}]}`}`,
   ].filter(Boolean).join("\n");
@@ -73,6 +76,7 @@ const FIXED_REPLY = "Return exactly one row for every row above, with \"from\" h
 
 const CUSTOM_REPLY = [
   "Change only what the instruction asks for and return every other row word for word, with its figures and years as they are.",
+  "When it asks for a number of new rows, such as \"give me 2 on water\", add exactly that many and keep the rows above.",
   "\"from\" holds the id of the row a returned row came from: several ids when rows are merged into it, the same id in each part when a row is split, and [] for a new row.",
   "Return the rows in the order the topic should have. List the ids of rows the instruction removes in \"removed\". Every id above must appear in a \"from\" or in \"removed\", never in both.",
 ].join(" ");
