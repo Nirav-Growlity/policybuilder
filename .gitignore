@@ -24,3 +24,22 @@ brag-output*/
 # Policy PDF engine parity renders (regenerate with src/scripts/policy-typst-parity.ts)
 /.scratch/*/parity/
 /.scratch/*/parity-steps/
+
+# Client policies, SOPs, handbooks and other reference documents. Keep them on your computer: this repository can be public.
+/Policies - Kenal/
+/Polices- All Comapnies Hetvi/
+/KUSH_Policies/
+/SOP Manual  Employee Handbook/
+/Employee Handbook - SOP Manual/
+/Kenal - EcoVadis Policies/
+/Hetvi- Policies/
+/KUSH/
+/SOP/
+/Employee Handbook/
+/Risk Assessment/
+/Risk assessment 1/
+/Risk, Training & COC/
+/Supplier Code of Conduct 1/
+/Suppliers Code of Conduct/
+/Training Material 1/
+/Training Material/
