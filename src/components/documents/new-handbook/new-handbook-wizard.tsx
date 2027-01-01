@@ -7,6 +7,7 @@ import { AppTransitionScreen } from "@/components/ui/app-transition-screen";
 import { ApplicationSurface } from "@/components/ui/application-surface";
 import { useToast } from "@/components/ui/toast";
 import { extractLogoPalette } from "@/lib/logo-palette";
+import { canMutateOrganization } from "@/lib/policycraft-access-policy";
 import { usePolicyCraftScope } from "@/lib/policycraft-client-scope";
 import type { PolicyCraftOrganization } from "@/lib/policycraft-access-types";
 import type { Company } from "@/lib/types";
@@ -78,7 +79,7 @@ export function NewHandbookWizard() {
       try {
         const access = await fetchAccess();
         const role = access.actor.role;
-        const candidates = access.organizations.filter((item) => !item.deleted && (role === "admin" || !item.expired));
+        const candidates = access.organizations.filter((item) => canMutateOrganization(access.actor, item));
         const target = requestedOrgId ? candidates.find((item) => item.id === requestedOrgId) : candidates[0];
         if (!target) throw new Error(requestedOrgId ? "This organization is not available for new documents." : "Ask an administrator to assign an active organization to your account.");
         setScope({ userId: access.actor.id, role, organizationId: target.id, organizationName: target.name });

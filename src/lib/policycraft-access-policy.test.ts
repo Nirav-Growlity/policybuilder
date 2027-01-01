@@ -14,12 +14,24 @@ test("admins can review historical organizations but only write active records",
   assert.equal(canMutateOrganization(admin, { id: 7, deleted: false, expired: true }), true);
 });
 
-test("managers need a current assignment and an available organization", () => {
+test("managers need a current assignment and keep access after the subscription expires", () => {
   const manager = { role: "manager" as const };
   assert.equal(canAccessOrganization(manager, { id: 7, deleted: false, expired: false }, true), true);
   assert.equal(canAccessOrganization(manager, { id: 7, deleted: false, expired: false }, false), false);
-  assert.equal(canAccessOrganization(manager, { id: 7, deleted: false, expired: true }, true), false);
+  assert.equal(canAccessOrganization(manager, { id: 7, deleted: false, expired: true }, true), true);
+  assert.equal(canMutateOrganization(manager, { id: 7, deleted: false, expired: true }, true), true);
+  assert.equal(canAccessOrganization(manager, { id: 7, deleted: false, expired: true }, false), false);
+  assert.equal(canMutateOrganization(manager, { id: 7, deleted: false, expired: true }, false), false);
   assert.equal(canAccessOrganization(manager, { id: 7, deleted: true, expired: false }, true), false);
+  assert.equal(canMutateOrganization(manager, { id: 7, deleted: true, expired: true }, true), false);
+});
+
+test("the client's own users lose access when the subscription expires", () => {
+  const user = { role: "user" as const };
+  const expired = { id: 7, source: "esg" as const, deleted: false, expired: true };
+  assert.equal(canAccessOrganization(user, expired, true), false);
+  assert.equal(canMutateOrganization(user, expired, true), false);
+  assert.equal(canMutateOrganization(user, { ...expired, expired: false }, true), true);
 });
 
 test("legacy users can never access a standalone organization even when IDs collide", () => {

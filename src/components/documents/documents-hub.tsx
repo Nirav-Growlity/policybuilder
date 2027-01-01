@@ -13,6 +13,7 @@ import { ApplicationSurface } from "@/components/ui/application-surface";
 import { usePolicyCraftWorkspace } from "@/components/workspace/workspace-shell";
 import { DelayedLoading, ListFooter, ListRegion, useProgressiveList } from "@/components/workspace/workspace-list";
 import { SelectionPill, TiltCover, useRecordMotion, WorkspaceHero, WorkspaceSheet, WS_EASE } from "@/components/workspace/workspace-motion";
+import { canMutateOrganization } from "@/lib/policycraft-access-policy";
 import { getSopManual, listManuals, saveSopManual, setSopManualArchived, deleteSopManual, type ManualSummary, type ManualView } from "@/lib/sop/client-api";
 import { DEFAULT_SOP_TEMPLATE_ID, SOP_TEMPLATE_IDS } from "@/lib/sop/types";
 import { manualSummaryLine } from "./manual-helpers";
@@ -41,8 +42,8 @@ export function DocumentsHub() {
   const { access } = usePolicyCraftWorkspace();
   const role = access.actor.role;
   const organizations = React.useMemo(
-    () => access.organizations.filter((organization) => !organization.deleted && (role === "admin" || !organization.expired)),
-    [access.organizations, role],
+    () => access.organizations.filter((organization) => canMutateOrganization(access.actor, organization)),
+    [access],
   );
   const requestedOrgId = Number(searchParams.get("orgId")) || null;
   // Like the policy lists: every organization at once unless one is picked.

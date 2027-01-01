@@ -4,12 +4,13 @@ import * as React from "react";
 import Link from "next/link";
 import { motion } from "motion/react";
 import { ArrowRight, BookOpen, Building2, House, PencilLine, Search } from "lucide-react";
-import { ApplicationInput } from "@/components/ui/app-primitives";
+import { ApplicationInput, ApplicationStatus } from "@/components/ui/app-primitives";
 import { ApplicationSurface } from "@/components/ui/application-surface";
 import { isStandaloneOrganization, OrganizationSourceLabel } from "@/components/workspace/organization-source-label";
 import { usePolicyCraftWorkspace } from "@/components/workspace/workspace-shell";
 import { Avatar, useRecordMotion, WorkspaceHero, WorkspaceSheet, WS_EASE } from "@/components/workspace/workspace-motion";
 import { listSopManuals } from "@/lib/sop/client-api";
+import { canMutateOrganization } from "@/lib/policycraft-access-policy";
 import { policyCraftScopedUrl } from "@/lib/policycraft-scope-utils";
 import type { PolicyDocumentSummary } from "@/lib/policycraft-types";
 import styles from "@/app/dashboard/page.module.css";
@@ -27,7 +28,7 @@ const plural = (value: number, one: string, many = `${one}s`) => `${value} ${val
  */
 export function ManagerOrganizations() {
   const { access } = usePolicyCraftWorkspace();
-  const organizations = React.useMemo(() => access.organizations.filter((item) => !item.deleted && !item.expired), [access.organizations]);
+  const organizations = React.useMemo(() => access.organizations.filter((item) => canMutateOrganization(access.actor, item)), [access]);
   const [counts, setCounts] = React.useState<Record<number, Counts | "failed">>({});
   const [query, setQuery] = React.useState("");
   const recordMotion = useRecordMotion();
@@ -106,6 +107,7 @@ export function ManagerOrganizations() {
                         <p className={styles.recordMeta}>
                           <span className={styles.stepChip}><OrganizationSourceLabel organization={organization} className={own.source} /></span>
                           {organization.code ? <span>{organization.code}</span> : null}
+                          {organization.expired ? <ApplicationStatus tone="warning">Subscription expired</ApplicationStatus> : null}
                         </p>
                         <p className={own.counts} aria-live="polite">
                           {count === undefined ? <span className={own.pending}>Counting policies and documents…</span>

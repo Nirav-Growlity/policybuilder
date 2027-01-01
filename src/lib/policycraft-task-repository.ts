@@ -198,7 +198,8 @@ function progressFromWorkRow(row: WorkRow): PolicyCraftTaskProgress | null {
 function toWork(row: WorkRow): PolicyCraftManagerWork {
   const unavailableReason = policyCraftTaskUnavailableReason({
     organizationDeleted: Boolean(row.organization_deleted),
-    organizationExpired: row.organization_expiry !== null && new Date(row.organization_expiry).getTime() < Date.now(),
+    // Unlike a task, a policy can still be opened and edited after the subscription expires.
+    organizationExpired: false,
     managerActive: Boolean(row.manager_active && !row.manager_deleted && row.manager_access_status === "active"),
     organizationAssigned: Boolean(row.manager_org_active),
   }) || (row.document_archived !== null ? "The linked draft is archived." : null);
