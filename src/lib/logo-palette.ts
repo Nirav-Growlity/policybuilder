@@ -1,4 +1,5 @@
-import type { LogoColorPalette } from "./types";
+import { LOGO_READ_PX, readLogoMark } from "./logo-mark";
+import type { LogoColorPalette, LogoMark } from "./types";
 
 export type LogoColorSample = { r: number; g: number; b: number; a?: number };
 
@@ -117,7 +118,7 @@ export function deriveLogoPalette(samples: readonly LogoColorSample[]): LogoColo
   return { primary: hex(primary), primaryDark, soft, accent: hex(accent), onPrimary };
 }
 
-/** Extracts visible logo pixels in the browser; only the small HEX palette is persisted. */
+/** Extracts visible logo pixels in the browser; only the small HEX palette and a few numbers about the logo's shape and tones are persisted. */
 export async function extractLogoPalette(dataUrl: string): Promise<LogoColorPalette | undefined> {
   if (typeof window === "undefined" || typeof document === "undefined") return undefined;
 
@@ -140,7 +141,26 @@ export async function extractLogoPalette(dataUrl: string): Promise<LogoColorPale
   const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
   const samples: LogoColorSample[] = [];
   for (let index = 0; index < pixels.length; index += 4) samples.push({ r: pixels[index], g: pixels[index + 1], b: pixels[index + 2], a: pixels[index + 3] });
-  return deriveLogoPalette(samples);
+  const palette = deriveLogoPalette(samples);
+  const mark = palette && extractLogoMark(image, sourceWidth, sourceHeight);
+  return palette && mark ? { ...palette, mark } : palette;
+}
+
+/** Thin letters are lost at the size that is enough for colours, so the logo is drawn again, larger. */
+function extractLogoMark(image: HTMLImageElement, sourceWidth: number, sourceHeight: number): LogoMark | undefined {
+  try {
+    const scale = LOGO_READ_PX / Math.max(sourceWidth, sourceHeight);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(sourceWidth * scale));
+    canvas.height = Math.max(1, Math.round(sourceHeight * scale));
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return undefined;
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return readLogoMark({ width: canvas.width, height: canvas.height, data: context.getImageData(0, 0, canvas.width, canvas.height).data });
+  } catch {
+    // The colours are worth keeping without it.
+    return undefined;
+  }
 }
 
 function loadLogoImage(dataUrl: string): Promise<HTMLImageElement> {

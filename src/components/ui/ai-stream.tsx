@@ -46,17 +46,22 @@ export function Composing({ lines = 3, note = "Drafting from your company profil
 }
 
 /** A long-form section while the AI writes it. Takes the writing field's class so the swap back is seamless. */
-export function StreamingProse({ reveal, className, label, fallback }: {
+export function StreamingProse({ reveal, item, className, label, fallback }: {
   reveal: TextReveal;
+  /** When the reveal holds several rows, the id of the row shown here: each item is an id and its text, split by FIELD_BREAK. */
+  item?: string;
   className?: string;
   label?: string;
   /** Text to keep on screen (dimmed) until the first new words arrive, when rewriting an existing section. */
   fallback?: React.ReactNode;
 }) {
-  const text = useRevealText(reveal);
+  const revealed = useRevealText(reveal);
+  const items = item === undefined ? [] : revealed.split(ITEM_BREAK).map((entry) => entry.split(FIELD_BREAK));
+  const place = items.findIndex(([id, text]) => id === item && Boolean(text));
+  const text = item === undefined ? revealed : items[place]?.[1] ?? "";
   return (
     <div className={clsx(className, styles.prose)} aria-label={label} aria-busy="true" data-streaming={text ? "" : undefined}>
-      {text ? <StreamTokens text={text} /> : fallback ?? <Composing />}
+      {text ? <StreamTokens text={text} caret={item === undefined || place === items.length - 1} /> : fallback ?? <Composing />}
     </div>
   );
 }

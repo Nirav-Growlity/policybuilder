@@ -226,7 +226,44 @@ export type DocumentThemePalette = {
 };
 
 /** Persisted colors extracted from the uploaded company logo. */
-export type LogoColorPalette = Pick<DocumentThemePalette, "primary" | "primaryDark" | "soft" | "accent" | "onPrimary">;
+export type LogoColorPalette = Pick<DocumentThemePalette, "primary" | "primaryDark" | "soft" | "accent" | "onPrimary"> & {
+  /** Read from the same pixels. Missing on palettes saved before covers used it. */
+  mark?: LogoMark;
+};
+
+/** The shape of a logo and how much of it a light and a dark ground hide, so a cover can place it without its pixels. */
+export type LogoMark = {
+  /** Width over height of the whole picture. */
+  aspect: number;
+  /** Empty margins inside the picture, as shares of it: left, top, right, bottom. */
+  inset: [number, number, number, number];
+  /** Shares of the logo that cannot be seen on white and on near-black. */
+  onWhite: number;
+  onBlack: number;
+  /** It has a background of its own, so nothing behind it can hide it. */
+  solid?: true;
+  /** Its main colours, largest first, unless it is solid. Missing on notes from before they were kept. */
+  colours?: LogoColour[];
+};
+
+/** `area` is this colour's share of the logo, `lost` the share of the logo that cannot be seen on a ground of this colour. */
+export type LogoColour = { color: string; area: number; lost: number };
+
+/** What an AI cover remembers about its artwork where the brand stands, for a logo or name that changes later. */
+export type CoverBrandNote = {
+  /** The place for a logo, mm. */
+  box: { x: number; y: number; width: number; height: number };
+  align: "left" | "center" | "right";
+  /** How the company name reads there. */
+  name: { color: string; shadow?: true; band?: string };
+  /** Whether the artwork there hides light and dark parts of a logo. */
+  hidesLight: boolean;
+  hidesDark: boolean;
+  /** The main colours of the artwork there, with their shares. Missing on covers from before they were kept. */
+  ground?: { color: string; share: number }[];
+  /** The logo the cover was made with. */
+  logo?: LogoMark;
+};
 
 export type ThemeBackground =
   | { kind: "solid"; color: string }
@@ -245,8 +282,12 @@ export type LogoScale = number | "small" | "medium" | "large";
 export type PageBorderScope = "all" | "all-except-cover" | "cover";
 export type PageBorder = { enabled: boolean; widthPt: number; insetMm: number; color?: string; scope: PageBorderScope };
 
+/** Colour of every line that draws a policy table. Not set: the document's line colour. */
+export type TableBorder = { color?: string };
+
 export type DocumentThemeOverrides = {
   pageBorder?: PageBorder;
+  tableBorder?: TableBorder;
   schemaVersion: 1;
   customThemeName?: string;
   colors?: Partial<DocumentThemePalette>;
@@ -306,7 +347,14 @@ export type PolicyFeatureImage = {
 
 export type CoverBinding = "policyTitle" | "companyName" | "documentNumber" | "effectiveDate" | "revision" | "nextReview";
 
+/** Two-colour gradient; `angle` is a CSS angle, 0 to 360. */
+export type CoverGradient = { from: string; to: string; angle: number };
+
 export type CoverElementGeometry = {
+  /** Layer name shown in the editor. */
+  name?: string;
+  /** Layers sharing a groupId are selected and moved together. */
+  groupId?: string;
   x: number;
   y: number;
   width: number;
@@ -318,12 +366,27 @@ export type CoverElementGeometry = {
   zIndex: number;
   visible: boolean;
   locked: boolean;
+  /** The layer's job in a styled title. Authored covers only. */
+  role?: CoverElementRole;
 };
+
+/** A whole title, its two halves (`part` of the policy title), or the rules, bars and pills around it. */
+export type CoverElementRole = "title" | "titleLead" | "titleLast" | "titleAccent";
+
+export type CoverDateFormat = "iso" | "short" | "long";
+
+export type CoverTextContent =
+  | { kind: "literal"; text: string }
+  /**
+   * `prefix` prints only when the value is not empty; `dateFormat` applies to dates only.
+   * `part` applies to the policy title only: all words but the last, or the last word.
+   */
+  | { kind: "binding"; binding: CoverBinding; prefix?: string; dateFormat?: CoverDateFormat; part?: "lead" | "last" };
 
 export type CoverTextElement = CoverElementGeometry & {
   id: string;
   type: "text";
-  content: { kind: "literal"; text: string } | { kind: "binding"; binding: CoverBinding };
+  content: CoverTextContent;
   fontFamily: string;
   fontSize: number;
   color: string;
@@ -333,6 +396,27 @@ export type CoverTextElement = CoverElementGeometry & {
   align: "left" | "center" | "right";
   lineHeight: number;
   letterSpacing: number;
+  uppercase?: boolean;
+  /** Omitted means top. */
+  verticalAlign?: "top" | "middle" | "bottom";
+  /** True is the soft shadow. "edge" is the thin dark edge AI covers printed with before they could be edited. */
+  shadow?: boolean | "edge";
+  /** Line breaks kept from a cover made before the editor, which no box width gives. They hold for these words in this width and lettering only: see `keptCoverLines`. */
+  keptLines?: { lines: string[]; fit: string };
+  /*
+   * Lettering effects, for authored covers only. What is saved may not all
+   * print together: `getCoverTextPresentation` says what does.
+   */
+  /** Fills every printed line from the top of its capitals to its baseline. Wins over `color`. */
+  gradient?: { from: string; to: string };
+  /** Points, centred on the letter edge and drawn over the fill. */
+  outline?: { color: string; width: number };
+  /** Only the outline is drawn. Ignored without one. */
+  hollow?: true;
+  /** A hard-edged copy behind the letters, moved by millimetres. */
+  offsetShadow?: { color: string; x: number; y: number };
+  /** A band behind every printed line. Millimetres. */
+  highlight?: { color: string; padding: number; radius: number };
 };
 
 export type CoverImageElement = CoverElementGeometry & {
@@ -342,6 +426,8 @@ export type CoverImageElement = CoverElementGeometry & {
   fit: "contain" | "cover";
   focalPoint: { x: number; y: number };
   altText: string;
+  /** Millimetres. */
+  cornerRadius?: number;
 };
 
 export type CoverLogoElement = CoverElementGeometry & {
@@ -352,18 +438,63 @@ export type CoverLogoElement = CoverElementGeometry & {
   fit: "contain";
   focalPoint: { x: number; y: number };
   altText: string;
+  /** Draw the file without its blank padding, as the standard cover does. */
+  trim?: boolean;
 };
 
-export type CoverElement = CoverTextElement | CoverImageElement | CoverLogoElement;
+export type CoverShapeKind = "rectangle" | "ellipse" | "triangle" | "line";
+
+export type CoverShapeElement = CoverElementGeometry & {
+  id: string;
+  type: "shape";
+  /** A triangle has its right angle bottom-left; a line runs through the vertical middle of its box. */
+  shape: CoverShapeKind;
+  fill: string | null;
+  /** Wins over `fill`. */
+  gradient?: CoverGradient;
+  stroke: string | null;
+  /** Points. */
+  strokeWidth: number;
+  /** Millimetres, rectangle only. */
+  cornerRadius: number;
+};
+
+export type CoverElement = CoverTextElement | CoverImageElement | CoverLogoElement | CoverShapeElement;
+
+export type CoverOverlay = {
+  color: string;
+  opacity: number;
+  /** `full` is an even tint; `top` and `bottom` fade from that edge to nothing at 70% of the page. */
+  from: "full" | "top" | "bottom";
+};
+
+/** The AI cover a cover was made from: a mark of how that looked, and its picture. */
+export type CoverOrigin = { look: string; picture?: string };
 
 export type CoverComposition = {
   schemaVersion: 1;
   sourceTemplateId: string;
+  /** Prints exactly as saved. Missing on AI covers and older saves, which print as a projection. */
+  authored?: true;
+  /** An AI cover nobody has edited yet. Its brand still follows the company: logo when there is one, else name. */
+  generated?: true;
+  /** Only on generated covers. */
+  brand?: CoverBrandNote;
+  /** Only on AI covers the user has opened in the editor. See lib/kept-ai-covers.ts. */
+  madeFrom?: CoverOrigin;
+  /** The policy title the layers were last laid out for. Under another one the title may need another size. */
+  titled?: string;
+  /** False on covers made before the editor: their picture has always hidden the policy's page border in the PDF. */
+  pageBorder?: false;
   background: {
     color: string;
     assetId?: string;
     fit: "contain" | "cover";
     focalPoint: { x: number; y: number };
+    /** Painted over the colour, under the image. */
+    gradient?: CoverGradient;
+    /** Painted over the image, under the layers. */
+    overlay?: CoverOverlay;
   };
   elements: CoverElement[];
 };
@@ -456,7 +587,13 @@ export interface Policy {
   coverComposition?: CoverComposition;
   /** The manually edited cover remains in coverComposition for compatibility. */
   aiCoverComposition?: CoverComposition;
+  /** AI covers the user edited in this policy and then swapped for another one, newest first. */
+  editedAICovers?: CoverComposition[];
+  /** Picture asset ids of the AI covers made for this policy, newest first. */
+  madeAICovers?: string[];
   activeCoverVariant?: "manual" | "ai";
+  /** The user picked the cover, so an automatic AI cover must not replace it. */
+  coverChosen?: true;
   company: Company;
   standards: string[];
   declaration: Declaration;

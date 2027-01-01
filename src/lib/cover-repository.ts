@@ -17,7 +17,7 @@ const stableAICoverTemplateId = (orgId: number, policyType: PolicyType, composit
 export function assetIdForBytes(bytes: Buffer): string { return createHash("sha256").update(bytes).digest("hex"); }
 
 export class CoverAssetUnavailableError extends Error {
-  constructor() { super("The policy artwork is unavailable in this organization."); }
+  constructor() { super("A picture or logo on this cover is no longer available. Replace or remove it, then export again."); }
 }
 
 export async function createCoverAsset(auth: PolicyCraftAuthContext, bytes: Buffer, mimeType: string, width: number, height: number) {
@@ -93,6 +93,8 @@ export async function createCoverTemplate(auth: PolicyCraftAuthContext, name: st
   } catch (cause) {
     const code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined;
     if (!isAICover || code !== "ER_DUP_ENTRY") throw cause;
+    // The same cover was in the library before and was deleted: it comes back as this user's.
+    await policyCraftPool.execute("UPDATE policycraft_cover_templates SET archived_at = NULL, name = ?, created_by_user_id = ?, lock_version = lock_version + 1, updated_at = CURRENT_TIMESTAMP(3) WHERE id = ? AND org_id = ? AND archived_at IS NOT NULL", [name.trim().slice(0, 160), Number(auth.user.id), id, auth.organization.id]);
   }
   return id;
 }

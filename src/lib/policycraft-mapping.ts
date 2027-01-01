@@ -1,3 +1,4 @@
+import { coverAssetIdFromReference } from "./cover-composition";
 import type { Policy, Site } from "./types";
 import type { CompanyMasterSnapshot } from "./policycraft-types";
 
@@ -61,6 +62,8 @@ export function mapCompanyMaster(organization: OrganizationRow, siteRows: SiteRo
 
 export function applyCompanyMaster(policy: Policy, snapshot: CompanyMasterSnapshot): Policy {
   const firstAddress = snapshot.sites[0]?.address || "";
+  // One stored logo can be named by its id and by its address.
+  const newLogo = snapshot.companyLogo !== undefined && (coverAssetIdFromReference(snapshot.companyLogo) || "") !== (coverAssetIdFromReference(policy.company.companyLogo) || "");
   return {
     ...policy,
     company: {
@@ -75,6 +78,8 @@ export function applyCompanyMaster(policy: Policy, snapshot: CompanyMasterSnapsh
       sites: snapshot.sites.map((site) => ({ ...site })),
       ...(snapshot.reportingPeriod ? { reportingPeriod: snapshot.reportingPeriod } : {}),
       ...(snapshot.companyLogo !== undefined ? { companyLogo: snapshot.companyLogo } : {}),
+      // Read from the old logo. The builder reads the new one.
+      ...(newLogo ? { logoPalette: undefined } : {}),
     },
   };
 }

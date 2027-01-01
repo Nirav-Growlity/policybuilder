@@ -16,6 +16,7 @@ import { alignGeneratedDraftTitle, nextUniqueDraftTitle } from "./policycraft-dr
 import { applyCompanyMaster } from "./policycraft-mapping";
 import { getCompanyMasterFromRegistry, policyCraftOrganizationLookupSql } from "./policycraft-organization-repository";
 import { initialPolicy } from "./initial-policy";
+import { newPolicySections } from "./section-order";
 import { calculatePolicyProgress } from "./policycraft-progress";
 import type { PolicyType } from "./types";
 
@@ -197,7 +198,8 @@ function progressFromWorkRow(row: WorkRow): PolicyCraftTaskProgress | null {
 function toWork(row: WorkRow): PolicyCraftManagerWork {
   const unavailableReason = policyCraftTaskUnavailableReason({
     organizationDeleted: Boolean(row.organization_deleted),
-    organizationExpired: row.organization_expiry !== null && new Date(row.organization_expiry).getTime() < Date.now(),
+    // Unlike a task, a policy can still be opened and edited after the subscription expires.
+    organizationExpired: false,
     managerActive: Boolean(row.manager_active && !row.manager_deleted && row.manager_access_status === "active"),
     organizationAssigned: Boolean(row.manager_org_active),
   }) || (row.document_archived !== null ? "The linked draft is archived." : null);
@@ -547,9 +549,10 @@ export async function startPolicyCraftTask(taskId: string, managerId: number): P
       } else {
         documentId = randomUUID();
         const company = await getCompanyMasterFromRegistry(task.org_id, connection);
+        const newPolicy = initialPolicy(task.policy_type);
         const documentState: PolicyCraftDocumentState = {
           step: "structure",
-          policy: applyCompanyMaster(initialPolicy(task.policy_type), company),
+          policy: applyCompanyMaster({ ...newPolicy, sections: newPolicySections(newPolicy.sections) }, company),
           importedPolicy: null,
         };
         const [existing] = await connection.execute<(RowDataPacket & { title: string })[]>(

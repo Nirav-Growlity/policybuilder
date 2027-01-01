@@ -39,6 +39,13 @@ function hasText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+/** Written once every focus area has content. Without focus areas, content under any other topic counts. */
+function everyAreaHasContent(policy: Policy, topics: [string, boolean][]) {
+  const filled = new Set(topics.filter(([, hasContent]) => hasContent).map(([topic]) => topic));
+  const areas = policy.focusAreas.filter(hasText);
+  return areas.length ? areas.every((area) => filled.has(area)) : filled.size > 0;
+}
+
 function sectionHasMeaningfulContent(policy: Policy, section: PolicySection): boolean {
   switch (section.kind) {
     case "preface": return hasText(policy.declaration.preface);
@@ -46,10 +53,10 @@ function sectionHasMeaningfulContent(policy: Policy, section: PolicySection): bo
     case "scope": return hasText(policy.declaration.scope);
     case "definitions": return hasText(policy.definitions?.content);
     case "focus": return policy.focusAreas.some(hasText);
-    case "qualitative": return visibleQualitativeEntries(policy)
-      .some(([, objectives]) => objectives.some(hasText));
-    case "quantitative": return visibleQuantitativeAreas(policy)
-      .some((area) => area.targets.some((target) => hasText(target.target)));
+    case "qualitative": return everyAreaHasContent(policy, visibleQualitativeEntries(policy)
+      .map(([area, objectives]) => [area, objectives.some(hasText)]));
+    case "quantitative": return everyAreaHasContent(policy, visibleQuantitativeAreas(policy)
+      .map(({ area, targets }) => [area, targets.some((target) => hasText(target.target))]));
     case "sdg": return policy.sdgs.some((goal) => Number.isInteger(goal) && goal >= 1 && goal <= 17);
     case "responsibilities": return policy.responsibilities.some((entry) => hasText(entry.role) && hasText(entry.duty));
     case "monitoring": return hasText(policy.monitoring);

@@ -19,7 +19,6 @@ export async function GET() {
       `SELECT m.org_id FROM policycraft_manager_organizations m
         INNER JOIN (${policyCraftOrganizationLookupSql}) o ON o.id = m.org_id
        WHERE m.manager_user_id = ? AND m.active = 1 AND o.is_deleted = 0
-         AND (o.expiry_date IS NULL OR o.expiry_date >= CURRENT_TIMESTAMP(3))
        ORDER BY o.company_name ASC, o.id ASC`,
       [Number(actor.user.id)],
     );

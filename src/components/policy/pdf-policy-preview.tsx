@@ -7,6 +7,7 @@ import { getPdfCanvasTransform, getPdfPageWidth } from "@/lib/pdf-preview-layout
 import { PdfRenderLoader } from "@/components/policy/pdf-render-loader";
 import styles from "@/components/policy/pdf-policy-preview.module.css";
 import { SelectMenu } from "@/components/ui/select-menu";
+import { withoutKeptCovers } from "@/lib/cover-composition";
 import type { Policy } from "@/lib/types";
 import { policyCraftExportContext, policyCraftScopeKey, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
 import { requestPolicyPreview } from "@/lib/pdf/policy-preview-request";
@@ -29,7 +30,7 @@ const STATUS_LABEL: Record<PreviewStatus, string> = { ready: "Up to date", updat
 export function PdfPolicyPreview({ policy, includeAuthorSignature = false, authorSignatureDate = "", signatureUpdatedAt, surface = "card" }: { policy: Policy; includeAuthorSignature?: boolean; authorSignatureDate?: string; signatureUpdatedAt?: string | number | null; surface?: PreviewSurface }) {
   const scope = usePolicyCraftScope((state) => state.scope);
   const scopeKey = policyCraftScopeKey(scope);
-  const body = JSON.stringify({ policy, includeAuthorSignature, authorSignatureDate, ...policyCraftExportContext(scope) });
+  const body = JSON.stringify({ policy: withoutKeptCovers(policy), includeAuthorSignature, authorSignatureDate, ...policyCraftExportContext(scope) });
   const key = JSON.stringify({ scopeKey, body, signatureUpdatedAt: includeAuthorSignature ? signatureUpdatedAt ?? null : null });
   const [active, setActive] = React.useState<PreviewResult | null>(null);
   const [candidate, setCandidate] = React.useState<PreviewResult | null>(null);

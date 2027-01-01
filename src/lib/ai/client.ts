@@ -5,11 +5,23 @@ import { useBuilder } from "../store";
 import { policyCraftScopeKey, policyCraftUrl, usePolicyCraftScope } from "../policycraft-client-scope";
 import { parsePartialJson } from "./partial-json";
 
-/** The route's own error message when it sent one, otherwise the status. */
+/** A request that never became an answer. `status` is the HTTP status, or 0 when the server could not be reached. */
+export class AIRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "AIRequestError";
+  }
+}
+
+/** With the route's own error message when it sent one. */
 async function errorFrom(res: Response) {
   const body = await res.json().catch(() => ({})) as { error?: unknown };
-  return typeof body.error === "string" && body.error ? body.error : `AI request failed: ${res.status}`;
+  return new AIRequestError(typeof body.error === "string" && body.error ? body.error : `AI request failed: ${res.status}`, res.status);
 }
+
+const unreachable = (cause: unknown): never => {
+  throw new AIRequestError(cause instanceof Error ? cause.message : "The server cannot be reached.", 0);
+};
 
 export async function callAI(ctx: AIContext): Promise<AIResponse> {
   const scope = usePolicyCraftScope.getState().scope;
@@ -22,7 +34,7 @@ export async function callAI(ctx: AIContext): Promise<AIResponse> {
       referencePolicy: useBuilder.getState().importedPolicy,
     }),
   });
-  if (!res.ok) throw new Error(await errorFrom(res));
+  if (!res.ok) throw await errorFrom(res);
   const result = await res.json();
   if (policyCraftScopeKey(scope) !== policyCraftScopeKey(usePolicyCraftScope.getState().scope)) throw new Error("The workspace changed during generation. Generate again in the current organization.");
   return result;
@@ -53,8 +65,8 @@ export async function streamAI(ctx: AIContext, { onPartial, signal }: StreamAIOp
       headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
       body: JSON.stringify({ ...ctx, referencePolicy: useBuilder.getState().importedPolicy }),
       signal,
-    });
-    if (!res.ok) throw new Error(await errorFrom(res));
+    }).catch(unreachable);
+    if (!res.ok) throw await errorFrom(res);
     if (!res.body || !res.headers.get("content-type")?.includes("ndjson")) {
       const result = await res.json() as AIResponse;
       assertSameScope();

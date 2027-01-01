@@ -1,4 +1,6 @@
-﻿import { LIBRARY_FONT_FACES } from "./document-font-library";
+﻿import { COVER_DISPLAY_FONT_FACES } from "./cover-display-font-library";
+import { LIBRARY_FONT_FACES } from "./document-font-library";
+import { entryOf } from "./plain-text";
 
 // Auto-generated per-family @font-face CSS for PDF export filtering. Do not hand-edit.
 const FACES: Record<string, string> = {
@@ -23,6 +25,13 @@ const FACES: Record<string, string> = {
 // The shared library (scripts/build-document-fonts.py) builds these faces
 // from the same files Word embeds.
 Object.assign(FACES, LIBRARY_FONT_FACES);
+
+// Display and script faces for covers (scripts/build-cover-display-fonts.py).
+// They are deliberately not in the document font options.
+Object.assign(FACES, COVER_DISPLAY_FONT_FACES);
+
+/** Families with no bold face. Nothing may set them bold: every output would fake it differently. */
+export const SINGLE_WEIGHT_FONT_FAMILIES: readonly string[] = ["Bebas Neue", "Abril Fatface", "DM Serif Display", "Great Vibes", "Pacifico", "Alfa Slab One"];
 
 // Sample documents and the font picker use Office-native families. Serve
 // them in preview/PDF from metric-compatible stand-ins so lines break where
@@ -51,7 +60,7 @@ export function fontFaceCssFor(families: readonly string[]): string {
     const base = family.split(",")[0].trim().replace(/^['"]+|['"]+$/g, "");
     if (!base || seen.has(base)) continue;
     seen.add(base);
-    const css = FACES[base];
+    const css = entryOf(FACES, base);
     if (css) out.push(css);
   }
   return out.join("");

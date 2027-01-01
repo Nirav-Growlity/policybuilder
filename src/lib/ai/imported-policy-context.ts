@@ -11,7 +11,6 @@ const REQUEST_KINDS: Partial<Record<AIRequestType, StandardSectionKind[]>> = {
   qualitative: ["qualitative", "focus"],
   quantitative: ["quantitative", "focus"],
   "quantitative-topic": ["quantitative", "focus"],
-  "quantitative-refine": ["quantitative", "focus"],
   sdg: ["sdg", "focus", "qualitative", "quantitative"],
   responsibilities: ["responsibilities"],
   monitoring: ["monitoring", "responsibilities"],
@@ -24,11 +23,15 @@ const REQUEST_KINDS: Partial<Record<AIRequestType, StandardSectionKind[]>> = {
  * is the source, and a brief that says "preserve the source" would make a
  * rewrite or a shorten hand the original text back unchanged. The text under
  * edit and the user's directive are the whole brief.
+ *
+ * With a user directive for new writing the document is background: the
+ * directive, not the document, decides what is written.
  */
 export function buildImportedPolicyContext(
   reference: ImportedPolicyContext | null | undefined,
   requestType: AIRequestType,
-  edit?: AIEdit
+  edit?: AIEdit,
+  directed = false
 ): string {
   if (!reference || edit) return "";
 
@@ -39,10 +42,12 @@ export function buildImportedPolicyContext(
   const outline = reference.sections.map((section) => `${"  ".repeat(section.level - 1)}- ${section.title} [${section.kind}]`).join("\n");
 
   const header = [
-    "PRIMARY IMPORTED POLICY CONTEXT",
+    directed ? "IMPORTED POLICY CONTEXT" : "PRIMARY IMPORTED POLICY CONTEXT",
     `File: ${reference.fileName}`,
     `Document title: ${reference.title}`,
-    "This user-imported policy is the main reference. Preserve its intent, terminology, level of detail, and section relationships. Its headings may differ from PolicyCraft labels; bracketed labels are semantic matches, not replacements for the source headings.",
+    `${directed
+      ? "The user imported this policy as background. Take the company's facts, names and terminology from it, but do not repeat its content where the user directive asks for something else."
+      : "This user-imported policy is the main reference. Preserve its intent, terminology, level of detail, and section relationships."} Its headings may differ from PolicyCraft labels; bracketed labels are semantic matches, not replacements for the source headings.`,
     `Document section outline:\n${outline}`,
     "Relevant source content:",
   ].join("\n");

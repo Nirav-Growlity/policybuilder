@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import nextConfig, { SOP_FONT_SLUGS } from "../next.config";
 import { SOP_FONT_FAMILIES } from "./sop/design/templates";
-import { sopFontFiles } from "./typst/fonts";
+import { policyFontFiles, sopFontFiles } from "./typst/fonts";
 
 // Next matches route keys and exclude globs with picomatch ({ dot, contains })
 // against "<project>/<file>" paths (next/dist/build/collect-build-traces.js).
@@ -61,8 +61,23 @@ test("the policy Word route keeps its embedded fonts and print SDG icons", () =>
   assert.ok(included(route, "public/fonts/word/inter-regular.ttf"));
   assert.ok(shipped(route, "public/fonts/word/inter-regular.ttf"));
   assert.ok(shipped(route, "public/E SDG Icons PRINT/E_SDG_PRINT-01.jpg"));
-  assert.ok(!shipped(route, "public/fonts/typst/inter-400.ttf"));
   assert.ok(!shipped(route, "public/fonts/inter-400.woff2"));
+});
+
+test("the policy Word route ships the Typst template, fonts and native binary behind its contents page numbers", () => {
+  const route = "/api/export/docx";
+  for (const file of ["lib/typst/policy/policy.typ", ...policyFontFiles().map(projectFile)]) {
+    assert.ok(included(route, file), `${file} is not included`);
+    assert.ok(shipped(route, file), `${file} is excluded`);
+  }
+  assert.ok(shipped(route, "node_modules/@myriaddreamin/typst-ts-node-compiler-linux-x64-gnu/typst-ts-node-compiler.linux-x64-gnu.node"));
+});
+
+test("sharp, which crops the running-header logo, ships with both policy export routes", () => {
+  for (const route of ["/api/export/pdf", "/api/export/docx"]) {
+    assert.ok(shipped(route, "node_modules/@img/sharp-linux-x64/lib/sharp-linux-x64.node"), route);
+    assert.ok(shipped(route, "node_modules/@img/sharp-libvips-linux-x64/lib/libvips-cpp.so"), route);
+  }
 });
 
 test("musl builds of native modules stay out of every function", () => {

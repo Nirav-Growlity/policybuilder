@@ -44,6 +44,20 @@ test("preserves blanks and uses organization address only when no sites exist", 
   assert.deepEqual(result.sites, [{ id: "organization-address", location: "Pune", address: "Office address", primaryFunction: "" }]);
 });
 
+test("a new organization logo drops what was read from the old one, and the same logo keeps it", () => {
+  const snapshot = { id: 9, code: "ORG-9", name: "Example Co", industry: "", subCategory: "", country: "", websiteLink: "", address: "", city: "", sites: [] };
+  const policy = initialPolicy("environmental");
+  const logoPalette = { primary: "#123456", primaryDark: "#112233", soft: "#EEEEEE", accent: "#998877", onPrimary: "#FFFFFF" };
+  const apply = (companyLogo: string | undefined, given?: string) => applyCompanyMaster({ ...policy, company: { ...policy.company, companyLogo, logoPalette } }, { ...snapshot, ...(given === undefined ? {} : { companyLogo: given }) }).company;
+  const stored = "/api/policycraft/cover-assets/logo-1?orgId=9";
+  for (const [before, given] of [["data:image/png;base64,AA==", stored], ["/api/policycraft/cover-assets/logo-2?orgId=9", stored], [stored, ""]]) {
+    const company = apply(before, given);
+    assert.equal(company.companyLogo, given);
+    assert.equal(company.logoPalette, undefined, `${before} to ${given}`);
+  }
+  for (const [before, given] of [[stored, stored], ["logo-1", stored], [stored, undefined]]) assert.equal(apply(before, given).logoPalette, logoPalette, `${before} to ${given}`);
+});
+
 test("applies the actual industry while retaining legacy sector and subsector fields", () => {
   const company = applyCompanyMaster(initialPolicy("environmental"), {
     id: 9, code: "ORG-9", name: "Example Co", industry: "Manufacturing", subCategory: "Chemicals",

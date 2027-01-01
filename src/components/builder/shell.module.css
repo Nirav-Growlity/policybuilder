@@ -110,6 +110,16 @@
 .headerButton:hover { background: var(--shell-inset); }
 .headerButtonActive { border-color: var(--shell-primary); background: var(--shell-selection); }
 .mobileWorkflow { display: none; }
+/* The header is full below this width; the pill's count says the same as its track. */
+@media (min-width: 600px) and (max-width: 1599px) { .headerEnd [data-pill-track] { display: none; } }
+/* With a task as well there is only room for the account's icon. */
+@media (min-width: 1440px) and (max-width: 1599px) { .headerEnd:has([data-task-chip]) [data-account-name] { display: none; } }
+/* On a phone the pill takes its own row, so the header buttons keep theirs. */
+@media (max-width: 599px) {
+  .headerEnd > [data-writing-pill] { flex: 1 0 100%; }
+  .headerEnd > [data-writing-pill] > button { width: 100%; }
+  .headerEnd [data-pill-track] { display: block; flex: 1; }
+}
 /* The mode switch keeps one position whichever mode is open and whatever the header holds.
    Desktop: centred in the header between equal columns. Wide: centred on the window, so it
    also stays put when the rail appears or collapses (--rail-offset is the rail's width). */
@@ -130,6 +140,10 @@
 .main { display: flex; min-width: 0; min-height: 0; flex: 1 1 auto; flex-direction: column; }
 .scrollRegion { min-height: 0; flex: 1 1 auto; overflow: auto; overscroll-behavior: contain; scroll-behavior: auto; }
 .frame { box-sizing: border-box; width: 100%; max-width: 80rem; margin: 0 auto; padding: 22px 24px 28px; }
+/* The cover editor takes the whole area and scrolls inside itself. */
+.scrollRegionEditing { overflow: hidden; }
+.frame.frameEditing { height: 100%; max-width: none; padding: 0; }
+.frameEditing > div { height: 100%; }
 /* Write steps hold running text, so they keep a readable measure. */
 .frame:has(:global([data-authoring-root])) { max-width: 62rem; padding-top: 28px; }
 .stepHeading { margin-bottom: 18px; }
@@ -174,10 +188,16 @@
 }
 @media (max-width: 599px) {
   .header { align-items: stretch; flex-direction: column; gap: 10px; }
-  .headerStart, .modeSwitch, .headerEnd { width: 100%; }
+  /* Stacked: a flex-basis would be a height here. */
+  .headerStart, .modeSwitch, .headerEnd { flex: 0 0 auto; width: 100%; }
   .modeSwitch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .modeButton { min-height: 40px; padding: 0 6px; font-size: 12.5px; }
   .headerEnd { justify-content: space-between; }
+  .shell[data-cover-editing] .header { flex-direction: row; flex-wrap: nowrap; align-items: center; gap: 8px; min-height: 48px; padding-block: 4px; }
+  .shell[data-cover-editing] :is(.headerStart, .headerEnd) { width: auto; }
+  .shell[data-cover-editing] .headerStart { flex: 1 1 0; }
+  .shell[data-cover-editing] .headerEnd { flex: none; }
+  .shell[data-cover-editing] :is(.divider, .separator, .orgName) { display: none; }
   .title { font-size: 18px; }
   .subtitle { white-space: normal; }
   .footer { flex-direction: column; align-items: stretch; }

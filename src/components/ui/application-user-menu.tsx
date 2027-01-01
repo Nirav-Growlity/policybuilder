@@ -34,7 +34,7 @@ export function ApplicationUserMenu({ user, workspaceHref, onSignOut, signingOut
     <DropdownMenu.Root>
       <DropdownMenu.Trigger className={`pc-ui ${styles.trigger}`} aria-label={`Account for ${identity}`}>
         <span className={styles.avatar} aria-hidden="true"><UserRound size={17} /></span>
-        <span className={styles.name}>{identity}</span>
+        <span className={styles.name} data-account-name="">{identity}</span>
         <ChevronDown size={14} aria-hidden="true" />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>

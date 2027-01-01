@@ -7,7 +7,7 @@ import { clsx } from "clsx";
 import { AnimatePresence, motion } from "motion/react";
 import { Textarea } from "./input";
 import { useApplicationSurface } from "./application-surface";
-import type { AIEditAction } from "@/lib/ai/prompts";
+import { MAX_INSTRUCTION_CHARS, type AIEditAction } from "@/lib/ai/prompts";
 import styles from "./ai-action-button.module.css";
 
 interface AIActionButtonProps {
@@ -29,6 +29,11 @@ interface AIActionButtonProps {
   hasContent?: boolean;
   /** What is being edited, for the menu hints: "section", "objective", "target". */
   subject?: string;
+  /** Set when one edit covers a whole list: its plural name, such as "objectives". */
+  collection?: string;
+  /** Tells apart buttons with the same words, for screen readers: "Energy objective 2". */
+  context?: string;
+  disabled?: boolean;
 }
 
 const EDIT_OPTIONS: { action: Exclude<AIEditAction, "custom">; title: string; hint: (subject: string) => string; icon: React.ReactNode }[] = [
@@ -39,6 +44,11 @@ const EDIT_OPTIONS: { action: Exclude<AIEditAction, "custom">; title: string; hi
 ];
 
 const ease = [0.22, 1, 0.36, 1] as const;
+
+/** A held Enter presses again and again: Stop, then the menu, then a paid request. Only the first press counts. */
+export function ignoreHeldEnter(event: React.KeyboardEvent) {
+  if (event.repeat && event.key === "Enter" && !(event.target instanceof HTMLTextAreaElement)) event.preventDefault();
+}
 
 export function AIActionButton({
   onGenerate,
@@ -52,6 +62,9 @@ export function AIActionButton({
   onEdit,
   hasContent = false,
   subject = "section",
+  collection,
+  context,
+  disabled = false,
 }: AIActionButtonProps) {
   const application = useApplicationSurface();
   const popoverId = React.useId();
@@ -71,11 +84,13 @@ export function AIActionButton({
     if (buttonRef.current) {
       const rect = buttonRef.current.getBoundingClientRect();
       const height = popoverRef.current?.getBoundingClientRect().height || 220;
+      const width = popoverRef.current?.offsetWidth || Math.min(360, window.innerWidth - 24);
       const below = rect.bottom + 8;
       const above = application && below + height > window.innerHeight - 12;
       setCoords({
         top: above ? Math.max(12, rect.top - height - 8) : below,
-        right: Math.max(12, window.innerWidth - rect.right),
+        // Lined up with the button, but never past the left edge of a narrow screen.
+        right: Math.max(12, Math.min(window.innerWidth - rect.right, window.innerWidth - width - 12)),
         above,
       });
     }
@@ -133,9 +148,15 @@ export function AIActionButton({
     };
   }, [open]);
 
-  const handleSuggest = async () => {
+  /** The menu goes away with the focus in it, so the focus returns to the button, which becomes Stop. */
+  const close = () => {
     setOpen(false);
     setMode("menu");
+    buttonRef.current?.focus({ preventScroll: true });
+  };
+
+  const handleSuggest = async () => {
+    close();
     await onGenerate();
   };
 
@@ -143,16 +164,14 @@ export function AIActionButton({
     e.preventDefault();
     const promptToSend = customPrompt.trim();
     if (editing && !promptToSend) return;
-    setOpen(false);
-    setMode("menu");
+    close();
     setCustomPrompt("");
     if (editing) await onEdit?.("custom", promptToSend);
     else await onGenerate(promptToSend || undefined);
   };
 
   const handleEdit = async (action: AIEditAction) => {
-    setOpen(false);
-    setMode("menu");
+    close();
     await onEdit?.(action);
   };
 
@@ -165,11 +184,12 @@ export function AIActionButton({
   const contentMotion = { initial: { opacity: 0, x: mode === "custom" ? 12 : -12 }, animate: { opacity: 1, x: 0 }, exit: { opacity: 0 } };
 
   return (
-    <div className="inline-flex items-center shrink-0">
+    // React also sends the keys of the menu here, although it is rendered in the body.
+    <div className="inline-flex items-center shrink-0" onKeyDown={ignoreHeldEnter}>
       <button
         ref={buttonRef}
         type="button"
-        disabled={loading && !stoppable}
+        disabled={disabled || (loading && !stoppable)}
         onClick={() => {
           if (loading) { onStop?.(); return; }
           if (!open) updateCoords();
@@ -180,7 +200,7 @@ export function AIActionButton({
         aria-controls={open ? popoverId : undefined}
         aria-haspopup={loading ? undefined : "dialog"}
         aria-busy={loading || undefined}
-        aria-label={stoppable ? "Stop writing" : undefined}
+        aria-label={stoppable ? "Stop writing" : context && !loading ? `${editing ? "AI edit" : label}, ${context}` : undefined}
         data-ai-trigger={variant}
         data-stoppable={stoppable || undefined}
       >
@@ -195,7 +215,7 @@ export function AIActionButton({
               {stoppable ? <span className={styles.stopMark} /> : null}
             </span>
             <span className={styles.busyLabel}>
-              <span className={styles.writingLabel}>{quiet ? "Refining" : "Writing"}</span>
+              <span className={styles.writingLabel}>{quiet && hasContent ? "Refining" : "Writing"}</span>
               {stoppable ? <span className={styles.stopLabel}>Stop</span> : null}
             </span>
           </>
@@ -205,7 +225,7 @@ export function AIActionButton({
               {quiet || editing ? <WandSparkles size={iconSize} /> : <Sparkles size={iconSize} />}
             </span>
             <span>{editing ? "AI edit" : label}</span>
-            {!quiet && <ChevronDown size={14} aria-hidden="true" className={styles.chevron} />}
+            <ChevronDown size={quiet ? 13 : 14} aria-hidden="true" className={styles.chevron} />
           </>
         )}
       </button>
@@ -234,12 +254,13 @@ export function AIActionButton({
                 <AnimatePresence mode="wait" initial={false}>
                   {mode === "menu" && editing ? (
                     <motion.div key="edit-menu" className={styles.menu} {...contentMotion} transition={{ duration: 0.16, ease }}>
+                      {collection ? <p className={styles.menuNote}>Applies to all {collection} in this topic</p> : null}
                       {EDIT_OPTIONS.map((option) => (
                         <button key={option.action} type="button" onClick={() => void handleEdit(option.action)} className={styles.option}>
                           <span className={styles.optionIcon} aria-hidden="true">{option.icon}</span>
                           <span className={styles.optionText}>
                             <span className={styles.optionTitle}>{option.title}</span>
-                            <span className={styles.optionHint}>{option.hint(subject)}</span>
+                            <span className={styles.optionHint}>{collection && option.action === "rewrite" ? `Replace these ${collection} with fresh drafts.` : option.hint(subject)}</span>
                           </span>
                         </button>
                       ))}
@@ -247,7 +268,7 @@ export function AIActionButton({
                         <span className={styles.optionIcon} aria-hidden="true"><PenLine size={16} /></span>
                         <span className={styles.optionText}>
                           <span className={styles.optionTitle}>Custom instruction</span>
-                          <span className={styles.optionHint}>Say how this {subject} should change.</span>
+                          <span className={styles.optionHint}>Say how {collection ? `these ${collection}` : `this ${subject}`} should change.</span>
                         </span>
                       </button>
                     </motion.div>
@@ -286,9 +307,10 @@ export function AIActionButton({
                         autoFocus
                         aria-label={editing ? "Custom instruction" : "Custom generation instructions"}
                         rows={editing ? 3 : 4}
+                        maxLength={MAX_INSTRUCTION_CHARS}
                         value={customPrompt}
                         onChange={(e) => setCustomPrompt(e.target.value)}
-                        placeholder={editing ? `e.g. Make this ${subject} more specific to our operations` : placeholder}
+                        placeholder={editing ? `e.g. Make ${collection ? `these ${collection}` : `this ${subject}`} more specific to our operations` : placeholder}
                         className={styles.prompt}
                       />
 

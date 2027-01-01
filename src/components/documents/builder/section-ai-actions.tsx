@@ -4,7 +4,7 @@ import * as React from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, ChevronDown, Minimize2, PenLine, RotateCcw, SpellCheck, Sparkles, WandSparkles } from "lucide-react";
 import { clsx } from "clsx";
-import { AIActionButton } from "@/components/ui/ai-action-button";
+import { AIActionButton, ignoreHeldEnter } from "@/components/ui/ai-action-button";
 import { Textarea } from "@/components/ui/input";
 import ai from "@/components/ui/ai-action-button.module.css";
 import type { SectionAiAction } from "./use-section-ai";
@@ -62,7 +62,7 @@ export function SectionAiActions({ hasContent, busy, onRun, onStop, label = "AI 
   const choose = (action: SectionAiAction, instruction?: string) => { setOpen(false); setCustom(null); onRun(action, instruction); };
 
   return (
-    <div ref={wrapper} className={styles.aiActions}>
+    <div ref={wrapper} className={styles.aiActions} onKeyDown={ignoreHeldEnter}>
       <button ref={trigger} type="button" className={ai.trigger} data-ai-trigger="primary" aria-expanded={open} aria-controls={open ? menuId : undefined} aria-haspopup="dialog" onClick={() => setOpen((value) => !value)}>
         <span className={ai.icon} aria-hidden="true"><WandSparkles size={15} /></span>
         <span>AI edit</span>

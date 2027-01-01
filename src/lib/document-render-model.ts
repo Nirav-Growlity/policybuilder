@@ -1,11 +1,16 @@
 import { SDG_DATA, getPolicyProfile } from "./constants";
-import { getPolicyDocumentTheme, getResolvedTypography, type DocumentSectionRecipe } from "./document-themes";
+import { getPolicyDocumentTheme, getResolvedTypography, runningLogoFit, type DocumentSectionRecipe } from "./document-themes";
 import { getEnabledSections, sectionHasContent } from "./sections";
 import { getCompanySites, type CoverComposition, type CoverElement, type CoverTextElement, type DocumentTextAlignment, type Policy, type PolicyFeatureImage, type PolicySection, type RichTextBlock } from "./types";
-import { getActiveCoverComposition, getActiveCoverVariant, removeLegacyThemeGradient } from "./cover-composition";
+import { COVER_DETAILS_GROUP_ID, COVER_HEIGHT_MM, COVER_WIDTH_MM, coverDetailElements, coverDetailLines, coverDetailRowMm, coverTextValue, getActiveCoverComposition, getActiveCoverVariant, getCoverBindingValue, removeLegacyThemeGradient, withCompanyBrand } from "./cover-composition";
+import { coverContrast } from "./cover-gallery/palettes";
+import { drawnCoverTextRows, estimateCoverTextWidthMm, resolveCoverTextLayout } from "./cover-renderer";
+import { withTitleInPlace } from "./stored-cover-title";
+import { pageHeaderMarginMm, pageMarginMm } from "./page-geometry";
 import { groupQuantitativeTargets } from "./quantitative";
 import { visibleQualitativeEntries, visibleQuantitativeAreas } from "./focus-area-catalog";
 import { resolveRevisionHistory } from "./revision-history";
+import { reviewMechanismText } from "./review-dates";
 import { resolvePolicyListFormatting } from "./list-formatting";
 import { collapseSpaces, typesetProse } from "./hyphenation";
 
@@ -59,6 +64,90 @@ function coverTextLayer(
     lineHeight: title ? 1.08 : 1.2,
     letterSpacing: 0,
   };
+}
+
+/** Where the standard cover's content starts in the PDF: 48 CSS pixels inside the page margins, which leave room for a logo in the header. */
+export function standardCoverInsetMm(theme: ReturnType<typeof getPolicyDocumentTheme>, hasLogo: boolean): { top: number; side: number } {
+  const padding = 48 * 25.4 / 96;
+  const margin = pageMarginMm(theme.pageBorder);
+  return { top: padding + (hasLogo ? pageHeaderMarginMm(theme.pageBorder, runningLogoFit(theme.logoScale).heightMm) : margin), side: padding + margin };
+}
+
+type CoverBox = { x: number; y: number; width: number; height: number };
+
+/** The upright box around an element that may be rotated about its centre. */
+function coverBounds({ x, y, width, height, rotation }: CoverBox & { rotation: number }): CoverBox {
+  const angle = rotation * Math.PI / 180;
+  const boundsWidth = Math.abs(width * Math.cos(angle)) + Math.abs(height * Math.sin(angle));
+  const boundsHeight = Math.abs(width * Math.sin(angle)) + Math.abs(height * Math.cos(angle));
+  return { x: x + (width - boundsWidth) / 2, y: y + (height - boundsHeight) / 2, width: boundsWidth, height: boundsHeight };
+}
+
+const DETAIL_GAP_MM = 5;
+const DETAIL_CLEARANCE_MM = 3;
+const DETAIL_LINE_HEIGHT = 1.35;
+/** Reads well on nearly every saved cover, where the brand colour often does not. */
+const DETAIL_INK = "#14181B";
+/** Brand text this far from near-black (a luminance of about 0.5) was made light for dark artwork, so the lines follow it. */
+const LIGHT_TEXT_CONTRAST = 9;
+
+/**
+ * The effective date and revision lines for a cover the user has not authored:
+ * directly under the title, or in the nearest spot that is clear of the title,
+ * the brand and the page margins.
+ */
+function projectedCoverDetails(policy: Policy, source: CoverComposition, title: CoverTextElement, brand: CoverElement, companyText: CoverTextElement | undefined, typography: ReturnType<typeof getResolvedTypography>, theme: ReturnType<typeof getPolicyDocumentTheme>): CoverTextElement[] {
+  const titleLayout = resolveCoverTextLayout(coverTextValue(policy, title), title, source);
+  const brandText = brand.type === "text" ? brand : companyText;
+  // Newer AI covers carry the two lines where the artwork leaves room for them. Older ones have
+  // layers with the same ids that never printed, so only the group tells them apart.
+  const saved = source.elements.filter((element): element is CoverTextElement => element.type === "text" && element.groupId === COVER_DETAILS_GROUP_ID).sort((a, b) => a.y - b.y)[0];
+  const fontSize = saved?.fontSize ?? Math.max(9, Math.min(brandText?.fontSize ?? 14, 14, titleLayout.presentation.fontSize * 0.45));
+  const lines = coverDetailLines(policy).map(({ text }) => text);
+  const needed = Math.max(...[...lines, "Effective date: 00-00-0000"].map((text) => estimateCoverTextWidthMm(text, fontSize))) + 1;
+
+  // A title already placed outside the usual margin keeps the lines lined up with it.
+  const margin = pageMarginMm(theme.pageBorder);
+  const left = Math.max(0, Math.min(margin, title.x));
+  const right = Math.min(COVER_WIDTH_MM, Math.max(COVER_WIDTH_MM - margin, title.x + title.width));
+  const width = Math.min(right - left, Math.max(70, needed));
+  const height = coverDetailRowMm(fontSize, DETAIL_LINE_HEIGHT) * 2;
+  const lastX = right - width;
+  const lastY = COVER_HEIGHT_MM - margin - height;
+
+  // An upright title only occupies its lines, not the whole box saved for it.
+  const drawn = drawnCoverTextRows(title, titleLayout);
+  const titleBounds = title.rotation ? coverBounds(title) : { ...title, height: Math.min(title.height, drawn.lines.length * drawn.rowMm) };
+  const taken = [titleBounds, coverBounds(brand)];
+  const isClear = (x: number, y: number) => taken.every((box) => x >= box.x + box.width + DETAIL_CLEARANCE_MM || x + width <= box.x - DETAIL_CLEARANCE_MM
+    || y >= box.y + box.height + DETAIL_CLEARANCE_MM || y + height <= box.y - DETAIL_CLEARANCE_MM);
+
+  const alignedX = title.align === "right" ? title.x + title.width - width : title.align === "center" ? title.x + (title.width - width) / 2 : title.x;
+  const wanted = { x: Math.min(lastX, Math.max(left, alignedX)), y: saved?.y ?? titleBounds.y + titleBounds.height + DETAIL_GAP_MM };
+  let spot = { x: wanted.x, y: Math.min(wanted.y, lastY) };
+  if (wanted.y > lastY || !isClear(wanted.x, wanted.y)) {
+    let nearest = Infinity;
+    for (const x of new Set([wanted.x, left, (left + lastX) / 2, lastX])) {
+      for (let y = margin; y <= lastY; y += 1) {
+        const distance = Math.hypot(x - wanted.x, y - wanted.y);
+        if (distance < nearest && isClear(x, y)) {
+          nearest = distance;
+          spot = { x, y };
+        }
+      }
+    }
+  }
+
+  return coverDetailElements(policy, {
+    ...spot,
+    width,
+    fontFamily: saved?.fontFamily ?? brandText?.fontFamily ?? typography.fontFamily,
+    fontSize,
+    color: saved?.color ?? (brandText && coverContrast(brandText.color, DETAIL_INK) >= LIGHT_TEXT_CONTRAST ? brandText.color : DETAIL_INK),
+    align: title.align,
+    lineHeight: DETAIL_LINE_HEIGHT,
+    zIndex: title.zIndex + 1,
+  });
 }
 
 /** Returns a display-only cover projection; the persisted composition stays unchanged. */
@@ -121,7 +210,25 @@ function projectCoverComposition(composition: CoverComposition, policy: Policy, 
   const overlayZ = Math.max(99, ...artwork.map((element) => element.zIndex + 1));
   const projectedTitle = { ...title, y: titleTop, zIndex: overlayZ + 1 };
   const projectedBrand = { ...brand, zIndex: overlayZ };
-  return { ...composition, elements: [...artwork, projectedBrand, projectedTitle].sort((left, right) => left.zIndex - right.zIndex) };
+  const details = projectedCoverDetails(policy, composition, projectedTitle, projectedBrand, companySource, typography, theme);
+  return { ...composition, elements: [...artwork, projectedBrand, projectedTitle, ...details].sort((left, right) => left.zIndex - right.zIndex) };
+}
+
+/** What a cover that is not authored prints today, including detail lines that are still empty. */
+export function projectLegacyCover(policy: Policy, composition: CoverComposition): CoverComposition {
+  const theme = getPolicyDocumentTheme(policy);
+  const cleaned = theme.background.kind === "solid" && composition.sourceTemplateId !== "custom" ? removeLegacyThemeGradient(composition) : composition;
+  return projectCoverComposition(cleaned, policy, getResolvedTypography(policy), theme);
+}
+
+/** The layers that print: an authored cover as saved (a generated one with the current brand, a title made for other words in the size that fits these), any other cover as its projection. */
+function printedCover(policy: Policy, composition: CoverComposition): CoverComposition {
+  if (composition.authored) {
+    const branded = withTitleInPlace(policy, withCompanyBrand(policy, composition));
+    return { ...branded, elements: branded.elements.filter((element) => element.visible) };
+  }
+  const projected = projectLegacyCover(policy, composition);
+  return { ...projected, elements: projected.elements.filter((element) => element.type !== "text" || element.groupId !== COVER_DETAILS_GROUP_ID || coverTextValue(policy, element).trim()) };
 }
 
 export type DocumentSectionContent =
@@ -156,6 +263,8 @@ export type DocumentRenderModel = {
     companyName: string;
     logo?: string;
     metadata: { label: string; value: string }[];
+    /** Effective date and revision, as printed under the title of the standard cover. Empty values are left out. */
+    details: { id: string; text: string }[];
     composition?: CoverComposition;
   };
   tocEntries: { id: string; index: number; title: string }[];
@@ -216,18 +325,16 @@ export function buildDocumentRenderModel(policy: Policy, authorApproval?: Author
       companyName,
       logo: policy.company.companyLogo,
       metadata: [
-        { label: "Document No.", value: policy.company.docNum || "" },
-        { label: "Effective Date", value: policy.company.effectiveDate || "" },
-        { label: "Revision", value: policy.company.revNum || "" },
-        { label: "Next Review", value: policy.company.reviewDate || "" },
+        { label: "Document No.", value: getCoverBindingValue(policy, "documentNumber") },
+        { label: "Effective Date", value: getCoverBindingValue(policy, "effectiveDate") },
+        { label: "Revision", value: getCoverBindingValue(policy, "revision") },
+        { label: "Next Review", value: getCoverBindingValue(policy, "nextReview") },
       ],
+      details: coverDetailLines(policy),
       variant: getActiveCoverVariant(policy),
       composition: (() => {
         const composition = getActiveCoverComposition(policy);
-        const cleaned = composition && theme.background.kind === "solid" && composition.sourceTemplateId !== "custom"
-          ? removeLegacyThemeGradient(composition)
-          : composition;
-        return cleaned ? projectCoverComposition(cleaned, policy, typography, theme) : undefined;
+        return composition ? printedCover(policy, composition) : undefined;
       })(),
     },
     tocEntries: sections.map(({ id, index, title }) => ({ id, index, title })),
@@ -250,10 +357,10 @@ export function buildDocumentRenderModel(policy: Policy, authorApproval?: Author
         }
       : undefined,
     footer: {
-      documentNumber: policy.company.docNum || "",
-      effectiveDate: policy.company.effectiveDate || "",
-      reviewDate: policy.company.reviewDate || "",
-      revision: policy.company.revNum || "",
+      documentNumber: getCoverBindingValue(policy, "documentNumber"),
+      effectiveDate: getCoverBindingValue(policy, "effectiveDate"),
+      reviewDate: getCoverBindingValue(policy, "nextReview"),
+      revision: getCoverBindingValue(policy, "revision"),
     },
   };
 }
@@ -291,7 +398,7 @@ function getSectionContent(policy: Policy, section: PolicySection): DocumentSect
     };
     case "responsibilities": return { type: "responsibilities", entries: policy.responsibilities };
     case "monitoring": return { type: "narrative", text: policy.monitoring };
-    case "review": return { type: "narrative", text: policy.reviewMechanism };
+    case "review": return { type: "narrative", text: reviewMechanismText(policy) };
     case "revision": return {
       type: "revision",
       entries: resolveRevisionHistory(policy.revisionHistory, policy.company.effectiveDate, policy.company.lastReviewDate, policy.company.reviewFrequency),

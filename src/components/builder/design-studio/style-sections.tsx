@@ -13,6 +13,7 @@ import {
   logoScalePercent,
   normalizeDocumentThemeOverrides,
   normalizeHexColor,
+  tableLineColor,
   themeBackgroundCss,
 } from "@/lib/document-themes";
 import { resolvePolicyListFormatting } from "@/lib/list-formatting";
@@ -313,6 +314,13 @@ export function LayoutSection() {
             </motion.div>
           ) : null}
         </AnimatePresence>
+      </Group>
+
+      <Group title="Tables">
+        <div className={styles.borderColor}>
+          <ColorField id="table-border-color" label="Border color" value={tableLineColor(resolved)} onChange={(color) => updateOverrides((current) => ({ ...current, tableBorder: { color } }))} />
+          {resolved.tableBorder ? <TextButton onClick={() => updateOverrides((current) => ({ ...current, tableBorder: undefined }))}>Use template color</TextButton> : null}
+        </div>
       </Group>
 
       <Disclosure title="List markers" summary={<span className={styles.disclosureCount}>{bulletCount} bulleted, {LIST_ROWS.length - bulletCount} numbered</span>}>

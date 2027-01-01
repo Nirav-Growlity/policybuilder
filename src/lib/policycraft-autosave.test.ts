@@ -86,3 +86,49 @@ test("flush rejects a failed save instead of allowing navigation as if it succee
   await assert.rejects(autosave.flush(), /offline/);
   autosave.cancel();
 });
+
+test("saving now ends with its own change, while the draft goes on changing", async () => {
+  const autosave = createDraftAutosave<number>(10_000);
+  const stored: number[] = [];
+  let latest = 0;
+  // Every save finds a newer draft waiting, as when the AI is writing.
+  const save = async (payload: number) => {
+    if (latest < 50) autosave.schedule(latest += 1, save);
+    await wait(1);
+    stored.push(payload);
+  };
+  autosave.schedule(latest, save);
+  await autosave.saveNow(latest = 1, save);
+  assert.ok(stored.at(-1)! >= 1, "what was there when Save was pressed is stored");
+  assert.ok(stored.length < 5, "and Save did not wait for the rest");
+  autosave.cancel();
+});
+
+test("saving now waits its turn behind a running save and stores the newest draft", async () => {
+  const autosave = createDraftAutosave<string>(10_000);
+  const stored: string[] = [];
+  const save = async (payload: string) => { await wait(5); stored.push(payload); };
+  const first = autosave.saveNow("first", save);
+  const second = autosave.saveNow("second", save);
+  const third = autosave.saveNow("third", save);
+  await first;
+  assert.deepEqual(stored, ["first"]);
+  await Promise.all([second, third]);
+  assert.deepEqual(stored, ["first", "third"]);
+});
+
+test("saving now says when it failed or when the draft was closed", async () => {
+  const autosave = createDraftAutosave<string>(10_000);
+  const fail = async () => { await wait(2); throw new Error("offline"); };
+  const both = [autosave.saveNow("a", fail), autosave.saveNow("b", fail)];
+  for (const outcome of await Promise.allSettled(both)) assert.equal(outcome.status, "rejected");
+  await autosave.saveNow("c", async () => undefined);
+  await autosave.flush();
+  const slow = autosave.saveNow("d", () => wait(5) as Promise<void>);
+  const late = autosave.saveNow("e", async () => undefined);
+  const turnedAway = assert.rejects(late, /closed/);
+  autosave.cancel();
+  await slow;
+  await turnedAway;
+  await assert.rejects(autosave.saveNow("f", async () => undefined), /closed/);
+});

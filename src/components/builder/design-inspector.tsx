@@ -35,6 +35,11 @@ function readStoredSection(): SectionId {
   return "template";
 }
 
+/** Design opens at this section next time. */
+export function openDesignAt(section: SectionId) {
+  try { window.sessionStorage.setItem(STORAGE_KEY, section); } catch {}
+}
+
 export function DesignInspector({ open, mobile, onClose }: { open: boolean; mobile: boolean; onClose: () => void }) {
   // Design mode only opens after a client-side click, so reading storage here cannot cause a hydration mismatch.
   const [section, setSection] = React.useState<SectionId>(readStoredSection);
@@ -48,7 +53,7 @@ export function DesignInspector({ open, mobile, onClose }: { open: boolean; mobi
     const to = SECTIONS.findIndex((item) => item.id === next);
     setDirection(to >= from ? 1 : -1);
     setSection(next);
-    try { window.sessionStorage.setItem(STORAGE_KEY, next); } catch {}
+    openDesignAt(next);
     if (focus) requestAnimationFrame(() => tabRefs.current[to]?.focus());
   };
 

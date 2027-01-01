@@ -17,7 +17,7 @@ export function CompanySetupScreen({ onContinue }: { onContinue: () => void }) {
         </Link>
         <div className="flex items-center gap-3">
           <span className="text-[13px] font-medium text-[var(--color-muted)]">
-            Step 1 of 2: Company Setup
+            Step 1 of 3: Company Setup
           </span>
         </div>
       </header>
@@ -27,7 +27,7 @@ export function CompanySetupScreen({ onContinue }: { onContinue: () => void }) {
         <div className="mb-8">
           <div>
             <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[var(--color-forest)]">
-              New document · Step 1 of 2
+              New document · Step 1 of 3
             </p>
             <h1 className="font-display text-[30px] md:text-[36px] leading-tight font-semibold tracking-tight mt-1 text-[var(--color-ink)]">
               Enter company information.

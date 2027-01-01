@@ -11,7 +11,11 @@ import { keepFinishedSentences, useGenerationStreams } from "@/lib/ai/use-genera
 import { BookOpen, Flag, MapPin } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
 import { getSection } from "@/lib/sections";
+import { claimPolicySection } from "@/lib/ai/policy-writer";
+import { sectionText, sectionTextPatch } from "@/lib/ai/policy-sections";
+import { whileThisPolicyIsOpen } from "@/lib/policycraft-client-scope";
 import { StepRoot, WritingField } from "./authoring-ui";
+import { QueuedBadge, useSectionWriting } from "./section-writing";
 
 const SECTIONS: {
   key: "preface" | "declaration" | "scope";
@@ -43,64 +47,73 @@ export function StepDeclaration() {
   const { policy, updatePolicy } = useBuilder();
   const { push } = useToast();
   const streams = useGenerationStreams();
+  const writing = useSectionWriting(streams);
 
   const generate = async (key: "preface" | "declaration" | "scope" | "definitions", customPrompt?: string, edit?: AIEdit) => {
+    const release = claimPolicySection(key);
     const { reveal, signal } = streams.start(key);
+    const isOpen = whileThisPolicyIsOpen();
     const name = key[0].toUpperCase() + key.slice(1);
     try {
-      const existing = key === "definitions" ? policy.definitions?.content || "" : policy.declaration[key];
-      const r = await streamAI({ type: key, policy, customPrompt, existingContent: existing, edit }, {
+      const r = await streamAI({ type: key, policy, customPrompt, existingContent: sectionText(policy, key), edit }, {
         signal,
         onPartial: (partial) => reveal.set(partial.text ?? ""),
       });
+      if (!isOpen()) return;
       // A stopped edit would cut the section short, so it changes nothing.
       if (edit && signal.aborted) { push(`${name} stopped. Nothing was changed.`, "info"); return; }
       const text = signal.aborted ? keepFinishedSentences(r.text ?? "") : r.text;
       if (text) {
         await reveal.finish(text);
-        updatePolicy((p) => key === "definitions"
-          ? { definitions: { title: p.definitions?.title || getSection(p, "definitions")?.title || "Definitions", content: text } }
-          : { declaration: { ...p.declaration, [key]: text } });
+        if (!isOpen()) return;
+        updatePolicy((p) => sectionTextPatch(p, key, text));
         push(signal.aborted ? `${name} stopped. Finished sentences were kept.` : edit ? `${name} ${EDIT_DONE[edit.action]}.` : `${name} generated`, signal.aborted ? "info" : "success");
       } else if (signal.aborted) {
         push(`${name} stopped before any text was written`, "info");
       }
     } catch {
-      push("AI generation failed", "error");
+      if (isOpen()) push("AI generation failed", "error");
     } finally {
+      release();
       streams.end(key, reveal);
     }
   };
+
+  const definitionsStream = writing.reveal("definitions", "definitions");
 
   return (
     <StepRoot>
       {SECTIONS.filter((s) => getSection(policy, s.key)?.enabled).map((s) => {
         const value = policy.declaration[s.key];
-        const isBusy = streams.busy(s.key);
+        const stream = writing.reveal(s.key, s.key);
         const configured = getSection(policy, s.key);
         return (
           <Panel
             key={s.key}
+            id={`section-${s.key}`}
             title={configured?.title || s.title}
             icon={s.icon}
             actions={
-              <AIActionButton
-                label="AI Write"
-                loading={isBusy}
-                onGenerate={(prompt) => generate(s.key, prompt)}
-                onStop={() => streams.stop(s.key)}
-                hasContent={Boolean(value.trim())}
-                onEdit={(action, instruction) => generate(s.key, undefined, { action, instruction })}
-              />
+              <>
+                {writing.queued(s.key) ? <QueuedBadge /> : null}
+                <AIActionButton
+                  label="AI Write"
+                  loading={Boolean(stream)}
+                  onGenerate={(prompt) => generate(s.key, prompt)}
+                  onStop={() => writing.stop(s.key, s.key)}
+                  hasContent={Boolean(value.trim())}
+                  onEdit={(action, instruction) => generate(s.key, undefined, { action, instruction })}
+                />
+              </>
             }
           >
             <WritingField
               value={value}
               label={configured?.title || s.title}
-              busy={isBusy}
-              stream={streams.reveal(s.key)}
+              busy={Boolean(stream)}
+              stream={stream}
               onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
-                updatePolicy((p) => ({ declaration: { ...p.declaration, [s.key]: e.target.value } }))
+                updatePolicy((p) => sectionTextPatch(p, s.key, e.target.value))
               }
               placeholder={s.hint}
             />
@@ -110,25 +123,29 @@ export function StepDeclaration() {
 
       {getSection(policy, "definitions")?.enabled && (
         <Panel
+          id="section-definitions"
           title={getSection(policy, "definitions")?.title || "Definition & Methodology"}
           icon={<BookOpen size={17} strokeWidth={1.8} />}
           actions={
-            <AIActionButton
-              label="AI Write"
-              loading={streams.busy("definitions")}
-              onGenerate={(prompt) => generate("definitions", prompt)}
-              onStop={() => streams.stop("definitions")}
-              hasContent={Boolean(policy.definitions?.content?.trim())}
-              onEdit={(action, instruction) => generate("definitions", undefined, { action, instruction })}
-            />
+            <>
+              {writing.queued("definitions") ? <QueuedBadge /> : null}
+              <AIActionButton
+                label="AI Write"
+                loading={Boolean(definitionsStream)}
+                onGenerate={(prompt) => generate("definitions", prompt)}
+                onStop={() => writing.stop("definitions", "definitions")}
+                hasContent={Boolean(policy.definitions?.content?.trim())}
+                onEdit={(action, instruction) => generate("definitions", undefined, { action, instruction })}
+              />
+            </>
           }
         >
           <WritingField
             value={policy.definitions?.content || ""}
             label={getSection(policy, "definitions")?.title || "Definition & Methodology"}
-            busy={streams.busy("definitions")}
-            stream={streams.reveal("definitions")}
-            onChange={(e) => updatePolicy((p) => ({ definitions: { title: p.definitions?.title || getSection(p, "definitions")?.title || "Definitions", content: e.target.value } }))}
+            busy={Boolean(definitionsStream)}
+            stream={definitionsStream}
+            onChange={(e) => updatePolicy((p) => sectionTextPatch(p, "definitions", e.target.value))}
           />
         </Panel>
       )}

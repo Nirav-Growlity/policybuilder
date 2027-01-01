@@ -1,10 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { useBuilder, getStepOrder, initialPolicy } from "@/lib/store";
+import { useBuilder, getStepOrder, initialPolicy, stepToKeep } from "@/lib/store";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { BuilderShell } from "@/components/builder/shell";
+import { createdPolicyCover } from "@/components/builder/ai-cover-workflow";
 import { PolicyMenu } from "@/components/builder/policy-menu";
 import { TaskPopover } from "@/components/builder/task-popover";
 import { StepStructure } from "@/components/builder/steps/step-structure";
@@ -21,6 +22,9 @@ import { useSearchParams } from "next/navigation";
 import { useRouter } from "next/navigation";
 import { PolicySelector } from "@/components/builder/policy-selector";
 import { CompanySetupScreen } from "@/components/builder/company-setup-screen";
+import { PolicySetupScreen, type PolicyStart } from "@/components/builder/policy-setup-screen";
+import { hasDefaultRoles, hasWrittenContent, policySectionItems, sectionsWithoutArea } from "@/lib/ai/policy-sections";
+import { blockPolicyWriting, resetPolicyWriter, stopPolicyWriting, takeWriteWhenOpened, writePolicySections, writeWhenOpened } from "@/lib/ai/policy-writer";
 import { CompanyInfoForm } from "@/components/builder/company-info-form";
 import { Modal } from "@/components/ui/modal";
 import type { ImportedPolicyContext, Policy, PolicyType } from "@/lib/types";
@@ -28,15 +32,17 @@ import { importedPolicyToPolicy, policyTypeLabel, sectionLabel, summarizeImport,
 import { flattenUnits, type ImportClassification } from "@/lib/docx/import-classification";
 import { revertPatch, sameDraftIdentity, touchedFieldsSnapshot, type DraftIdentity } from "@/lib/docx/load-guard";
 import { extractLogoPalette } from "@/lib/logo-palette";
+import { canMutateOrganization } from "@/lib/policycraft-access-policy";
 import { applyCompanyMaster } from "@/lib/policycraft-mapping";
 import type { PolicyCraftDocumentState, StoredPolicyDocument } from "@/lib/policycraft-types";
 import { createDraftAutosave } from "@/lib/policycraft-autosave";
 import { registerNavigationFlush } from "@/lib/policycraft-navigation-flush";
+import { endPolicySetup, isPolicySetupInProgress } from "@/lib/policy-setup-session";
 import { AlertTriangle } from "lucide-react";
 import Link from "next/link";
 import { PolicyPreview } from "@/components/policy/policy-preview";
 import type { PolicyCraftAccess, PolicyCraftOrganization, PolicyCraftWorkspaceScope } from "@/lib/policycraft-access-types";
-import { policyCraftScopeKey, policyCraftUrl, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
+import { holdOpenPolicy, policyCraftScopeKey, policyCraftUrl, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
 import { isCurrentPolicyCraftSignatureScope, policyCraftSignatureScopeKey, policyCraftSignatureUrl } from "@/lib/policycraft-signature-scope";
 import { policyCraftBuilderStorage, runPolicyCraftBuilderStorageTransition } from "@/lib/policycraft-builder-storage";
 import type { PolicyCraftTask } from "@/lib/policycraft-task-types";
@@ -47,7 +53,7 @@ import { ApplicationSurface } from "@/components/ui/application-surface";
 import { AppTransitionScreen } from "@/components/ui/app-transition-screen";
 import styles from "./builder-client.module.css";
 
-const STEP_RENDERERS: Record<string, React.ComponentType<{ onCoverEditingChange?: (editing: boolean) => void }>> = {
+const STEP_RENDERERS: Record<string, React.ComponentType<{ onCoverEditingChange?: (editing: boolean) => void; onBusyChange?: (busy: boolean) => void }>> = {
   structure: StepStructure,
   declaration: StepDeclaration,
   focus: StepFocus,
@@ -65,9 +71,30 @@ type BuilderDocument = StoredPolicyDocument & {
   orgId?: number;
 };
 
+/** Where the first text of a new policy appears. */
+const openingStep = (policy: Policy) => policySectionItems(policy)[0]?.step ?? "declaration";
+const NO_FOCUS_AREA = "Choose at least one focus area first. The AI writes objectives and targets for each one.";
+/** With "Create policy" the AI writes the roles too, so the standard ones are not there to pass for written. */
+const rolesFor = (start: PolicyStart, policy: Policy) => start === "write" && hasDefaultRoles(policy) ? [] : policy.responsibilities;
+const UNREAD = "The document could not be read";
+/** Why nothing was created when the document that Create waited for did not arrive. */
+const withoutDocument = (what: string) => `${what}, so nothing has been created yet. Press the button again to go on without it.`;
+/** Where a click on a link in this app leads, or null when this page stays open. */
+function linkDestination(event: MouseEvent): URL | null {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return null;
+  const anchor = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+  if (!anchor || anchor.target || anchor.hasAttribute("download")) return null;
+  const url = new URL(anchor.href, window.location.href);
+  return url.origin !== window.location.origin || `${url.pathname}${url.search}${url.hash}` === `${window.location.pathname}${window.location.search}${window.location.hash}` ? null : url;
+}
+const SAVE_CONFLICT = "This policy changed in another window. Reload it before continuing.";
+
 export function BuilderClient() {
   const params = useSearchParams();
   const key = `${params.get("draft") || "new"}:${params.get("orgId") || "auto"}`;
+  React.useEffect(holdOpenPolicy, []);
+  // Leaving before the new draft has opened: opening it later is not a request to write it.
+  React.useEffect(() => () => writeWhenOpened(null), []);
   return <ApplicationSurface className={styles.application}><BuilderClientWorkspace key={key} /></ApplicationSurface>;
 }
 
@@ -84,12 +111,14 @@ function BuilderClientWorkspace() {
     updatePolicy,
     hydrated,
   } = useBuilder();
+  const keptStep = useBuilder(stepToKeep);
   const { push, update: updateToast, dismiss: dismissToast } = useToast();
   const searchParams = useSearchParams();
   const selectedType = searchParams.get("type") as PolicyType | null;
   const draftId = searchParams.get("draft");
   const taskId = searchParams.get("taskId");
   const requestedOrgId = searchParams.get("orgId");
+  const setupRequested = searchParams.get("setup") === "1";
   const router = useRouter();
   const [dragOver, setDragOver] = React.useState(false);
   const [companyLoaded, setCompanyLoaded] = React.useState(false);
@@ -107,6 +136,7 @@ function BuilderClientWorkspace() {
   const [saveStatus, setSaveStatus] = React.useState<"idle" | "saving" | "saved" | "offline" | "conflict">("idle");
   const [taskContext, setTaskContext] = React.useState<PolicyCraftTask | null>(null);
   const taskHasIncompleteProgress = !taskContext?.progress || taskContext.progress.percentage < 100;
+  const unfinishedSections = taskContext?.progress ? taskContext.progress.totalSections - taskContext.progress.filledSections : 0;
   const [taskContextLoading, setTaskContextLoading] = React.useState(false);
   const [taskContextError, setTaskContextError] = React.useState("");
   const taskContextRequest = React.useRef(0);
@@ -118,7 +148,51 @@ function BuilderClientWorkspace() {
   const [taskIncompleteAcknowledged, setTaskIncompleteAcknowledged] = React.useState(false);
   const [taskCompleting, setTaskCompleting] = React.useState(false);
   const flushDraftForTaskRef = React.useRef<((force?: boolean) => Promise<void>) | null>(null);
-  const createAttempted = React.useRef(false);
+  // Step 3 of a new policy. Which type its choices are for, and how the policy starts once a button is pressed.
+  const [preparedType, setPreparedType] = React.useState<PolicyType | null>(null);
+  const [setupDone, setSetupDone] = React.useState(false);
+  const [openedWithText, setOpenedWithText] = React.useState(false);
+  const [starting, setStarting] = React.useState<PolicyStart | null>(null);
+  const [startError, setStartError] = React.useState("");
+  const [focusBusy, setFocusBusy] = React.useState(false);
+  const [documentsBeingRead, setDocumentsBeingRead] = React.useState(0);
+  const inSetup = draftId ? setupRequested && !setupDone && !openedWithText : Boolean(selectedType);
+  // One attempt per press, so a second render cannot create a second draft.
+  const startAttempt = React.useRef<AbortController | null>(null);
+  const callOffStart = React.useCallback((reason = "") => {
+    startAttempt.current?.abort();
+    startAttempt.current = null;
+    setStarting(null);
+    setStartError(reason);
+  }, []);
+  // Another type or organization, or a page that is already gone.
+  React.useEffect(() => inSetup ? () => callOffStart() : undefined, [callOffStart, inSetup, requestedOrgId, selectedType]);
+  /**
+   * The user is on the way out. The page can stay open for seconds after that, while the policy is saved or the next
+   * page loads, and until then a start would go on. Every way out calls this: links, Back and Forward, the buttons of
+   * step 3, and through the navigation flush signing out and whatever else saves first.
+   */
+  const leaveSetup = React.useCallback(() => {
+    callOffStart();
+    writeWhenOpened(null);
+    endPolicySetup();
+  }, [callOffStart]);
+  React.useEffect(() => {
+    const onClick = (event: MouseEvent) => { if (linkDestination(event)) leaveSetup(); };
+    // Also fires for a reload, which keeps the choices of step 3.
+    const onUnload = () => { callOffStart(); writeWhenOpened(null); };
+    document.addEventListener("click", onClick, true);
+    window.addEventListener("popstate", leaveSetup, true);
+    window.addEventListener("beforeunload", onUnload);
+    // Once there is a draft, its own flush takes this place.
+    const unregister = draftId ? undefined : registerNavigationFlush(async () => leaveSetup());
+    return () => {
+      document.removeEventListener("click", onClick, true);
+      window.removeEventListener("popstate", leaveSetup, true);
+      window.removeEventListener("beforeunload", onUnload);
+      unregister?.();
+    };
+  }, [callOffStart, draftId, leaveSetup]);
   const skipNextSave = React.useRef(false);
   const draftAutosave = React.useRef<ReturnType<typeof createDraftAutosave<PolicyCraftDocumentState>> | null>(null);
   const authorSignatureLoadKey = React.useRef("");
@@ -133,29 +207,35 @@ function BuilderClientWorkspace() {
     return () => autosave.cancel();
   }, []);
 
+  // Every way of saving goes through here, so the header never goes on saying "Saving…" after one that failed.
   saveDraftRef.current = async (nextState) => {
-    if (!backendDocumentId || !workspaceScope) throw new Error("The policy workspace is not ready to save.");
-    setSaveStatus("saving");
-    const response = await fetch(policyCraftUrl(`/api/policycraft/documents/${encodeURIComponent(backendDocumentId)}`, { ...workspaceScope, documentId: backendDocumentId }), {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: backendTitle || `${nextState.policy.company.name || "Untitled"} ${nextState.policy.policyType} policy`, state: nextState, lockVersion: backendLockVersion.current }),
-    });
-    if (response.status === 409) {
-      setSaveStatus("conflict");
-      push("This policy changed in another window. Reload it before continuing.", "error");
-      throw new Error("draft conflict");
+    try {
+      if (!backendDocumentId || !workspaceScope) throw new Error("The policy workspace is not ready to save.");
+      setSaveStatus("saving");
+      const response = await fetch(policyCraftUrl(`/api/policycraft/documents/${encodeURIComponent(backendDocumentId)}`, { ...workspaceScope, documentId: backendDocumentId }), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: backendTitle || `${nextState.policy.company.name || "Untitled"} ${nextState.policy.policyType} policy`, state: nextState, lockVersion: backendLockVersion.current }),
+      });
+      if (response.status === 409) {
+        setSaveStatus("conflict");
+        push("This policy changed in another window. Reload it before continuing.", "error");
+        throw new Error("draft conflict");
+      }
+      if (!response.ok) throw new Error("Could not save this policy.");
+      const data = await response.json();
+      const savedLockVersion = Number(data?.document?.lockVersion);
+      if (Number.isInteger(savedLockVersion) && savedLockVersion > 0) backendLockVersion.current = savedLockVersion;
+      lastSavedState.current = JSON.stringify(nextState);
+      setSaveStatus("saved");
+      // The task endpoint owns the persisted manager-progress snapshot. Refresh
+      // it after a successful document save so the task panel reflects that
+      // snapshot without conflating a task-read failure with a failed save.
+      if (workspaceAccess?.actor.role === "manager") await refreshTaskContextRef.current?.();
+    } catch (cause) {
+      if (!(cause instanceof Error && cause.message === "draft conflict")) setSaveStatus("offline");
+      throw cause;
     }
-    if (!response.ok) throw new Error("Could not save this policy.");
-    const data = await response.json();
-    const savedLockVersion = Number(data?.document?.lockVersion);
-    if (Number.isInteger(savedLockVersion) && savedLockVersion > 0) backendLockVersion.current = savedLockVersion;
-    lastSavedState.current = JSON.stringify(nextState);
-    setSaveStatus("saved");
-    // The task endpoint owns the persisted manager-progress snapshot. Refresh
-    // it after a successful document save so the task panel reflects that
-    // snapshot without conflating a task-read failure with a failed save.
-    if (workspaceAccess?.actor.role === "manager") await refreshTaskContextRef.current?.();
   };
 
   const loadTaskContext = React.useCallback(async () => {
@@ -234,7 +314,7 @@ function BuilderClientWorkspace() {
       if (!latestTask) throw new Error("The latest task state could not be loaded. Retry after the task progress refreshes.");
       const confirmIncomplete = (latestTask.progress?.percentage ?? 0) < 100;
       if (confirmIncomplete && !taskIncompleteAcknowledged) {
-        setTaskContextError("Confirm that you want to complete this task with empty sections.");
+        setTaskContextError("Confirm that you want to complete this task with unfinished sections.");
         return;
       }
       const response = await fetch(`/api/policycraft/tasks/${encodeURIComponent(latestTask.id)}/complete`, {
@@ -300,17 +380,17 @@ function BuilderClientWorkspace() {
           if (!loadedDocument || !Number.isInteger(documentOrganizationId)) throw new Error("This policy is missing its organization context. Contact an administrator.");
           targetOrganization = access.organizations.find((organization) => organization.id === documentOrganizationId);
           if (!targetOrganization) throw new Error("This policy’s organization is not assigned to your account.");
-          if (access.actor.role !== "admin" && (targetOrganization.deleted || targetOrganization.expired)) throw new Error("This organization is unavailable. Return to your workspace and choose an active organization.");
+          if (access.actor.role !== "admin" && !canMutateOrganization(access.actor, targetOrganization)) throw new Error("This organization is unavailable. Return to your workspace and choose an active organization.");
           if (requestedOrgId && Number(requestedOrgId) !== documentOrganizationId) throw new Error("The policy belongs to a different organization than the selected workspace.");
         } else {
           const requestedId = requestedOrgId ? Number(requestedOrgId) : null;
           if (requestedOrgId && (!Number.isInteger(requestedId) || requestedId! <= 0)) throw new Error("Choose a valid organization before creating a policy.");
           if (requestedId) targetOrganization = access.organizations.find((organization) => organization.id === requestedId);
-          else if (access.actor.role === "user" || access.organizations.filter((organization) => !organization.deleted && (access.actor.role === "admin" || !organization.expired)).length === 1) {
-            targetOrganization = access.organizations.find((organization) => !organization.deleted && (access.actor.role === "admin" || !organization.expired));
+          else if (access.actor.role === "user" || access.organizations.filter((organization) => canMutateOrganization(access.actor, organization)).length === 1) {
+            targetOrganization = access.organizations.find((organization) => canMutateOrganization(access.actor, organization));
           }
           if (requestedId && !targetOrganization) throw new Error("This organization is not assigned to your account.");
-          if (targetOrganization?.deleted || (access.actor.role !== "admin" && targetOrganization?.expired)) throw new Error("This organization is not available for new policies.");
+          if (targetOrganization && !canMutateOrganization(access.actor, targetOrganization)) throw new Error("This organization is not available for new policies.");
           if (!targetOrganization) {
             // Admins choose from the full organization picker in the admin workspace.
             if (access.actor.role === "admin") {
@@ -335,7 +415,7 @@ function BuilderClientWorkspace() {
         await runPolicyCraftBuilderStorageTransition(async () => {
           if (!active) return;
           policyCraftBuilderStorage.clearScope();
-          useBuilder.setState({ hydrated: false, step: "structure", policy: initialPolicy(), importedPolicy: null, coverEditorRequest: null, includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null });
+          useBuilder.setState({ hydrated: false, step: "structure", policy: initialPolicy(), setup: null, importedPolicy: null, coverEditorRequest: null, includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null });
           policyCraftBuilderStorage.setScope(access.actor.id, targetOrganization.id);
           await useBuilder.persist.rehydrate();
         });
@@ -352,6 +432,7 @@ function BuilderClientWorkspace() {
           if (loadedState.importedPolicy) setImportedPolicy(loadedState.importedPolicy);
           else clearImportedPolicy();
           setStep(loadedState.step);
+          setOpenedWithText(hasWrittenContent(loadedState.policy));
           setBackendDocumentId(loadedDocument.id);
           setBackendTitle(loadedDocument.title);
           const lockVersion = Number(loadedDocument.lockVersion);
@@ -389,6 +470,7 @@ function BuilderClientWorkspace() {
       setWorkspaceScope(null);
       setCompanyLoaded(false);
       setDocumentLoaded(!draftId);
+      setPreparedType(null);
       setBackendDocumentId(draftId);
       setBackendTitle("");
       void resolve();
@@ -397,9 +479,29 @@ function BuilderClientWorkspace() {
   }, [clearImportedPolicy, draftId, requestedOrgId, router, setImportedPolicy, setPolicy, setPolicyCraftScope, setStep, updatePolicy]);
 
   React.useEffect(() => {
-    if (!hydrated || !companyLoaded || !selectedType || draftId) return;
-    if (policy.policyType !== selectedType) startPolicy(selectedType);
-  }, [companyLoaded, draftId, hydrated, policy.policyType, selectedType, startPolicy]);
+    if (!hydrated || !companyLoaded || !selectedType || draftId || preparedType === selectedType) return;
+    // The local copy can be a policy opened earlier. A new one takes nothing from it but the company; only what was
+    // chosen and loaded on this step 3 stays after a reload.
+    const timer = window.setTimeout(() => {
+      const { policy: local, setup } = useBuilder.getState();
+      if (local.policyType !== selectedType || setup?.type !== selectedType || !isPolicySetupInProgress(setup.id)) startPolicy(selectedType);
+      setPreparedType(selectedType);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [companyLoaded, draftId, hydrated, preparedType, selectedType, startPolicy]);
+
+  // Create waits for a name that is being checked and a document that is being read.
+  const waitingFor = focusBusy ? "Waiting for the spelling check…" : documentsBeingRead > 0 ? "Waiting for the document…" : null;
+
+  // Only a draft created a moment ago with "Create policy" is written, and only once.
+  React.useEffect(() => {
+    if (!draftId || workspaceState !== "ready" || workspaceScope?.documentId !== draftId) return;
+    if (takeWriteWhenOpened(draftId)) writePolicySections(push, { cover: createdPolicyCover });
+  }, [draftId, push, workspaceScope, workspaceState]);
+
+  // The writing belongs to this policy, so it ends when another one opens or the builder closes.
+  React.useEffect(() => resetPolicyWriter, []);
+  React.useEffect(() => { blockPolicyWriting(saveStatus === "conflict" ? SAVE_CONFLICT : null); }, [saveStatus]);
 
   React.useLayoutEffect(() => {
     useBuilder.setState({ includeAuthorSignature: false, authorSignatureChoiceMade: false, authorSignatureDate: null, authorSignatureUpdatedAt: null });
@@ -441,53 +543,50 @@ function BuilderClientWorkspace() {
     };
   }, [companyLoaded, documentLoaded, draftId, hydrated, policy.policyType, selectedType, signatureScopeKey, workspaceScope]);
 
-  // Create the server draft once a policy type is known. Until then
-  // the existing local Zustand draft remains a safe temporary workspace.
-  React.useEffect(() => {
-    const selectedTypeReady = !selectedType || policy.policyType === selectedType;
-    const shouldCreate = hydrated && companyLoaded && documentLoaded && selectedTypeReady && !draftId && !backendDocumentId && !createAttempted.current && Boolean(selectedType);
-    if (!shouldCreate) return;
-    createAttempted.current = true;
-    const current = useBuilder.getState();
-    const state: PolicyCraftDocumentState = { step: current.step, policy: current.policy, importedPolicy: current.importedPolicy };
-    const controller = new AbortController();
-    let active = true;
+  // The server draft is created when the user leaves step 3, never by opening a link. Until then the local
+  // Zustand draft is a safe temporary workspace, so a failure leaves every choice as it is.
+  const createDraft = async (start: PolicyStart, signal: AbortSignal) => {
     const expectedScopeKey = policyCraftScopeKey(workspaceScope);
-    fetch(policyCraftUrl("/api/policycraft/documents", workspaceScope), {
-      method: "POST",
-      signal: controller.signal,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: `${current.policy.company.name || "Untitled"} ${current.policy.policyType} policy`, state }),
-    })
-      .then(async (response) => {
-        if (!active || response.status === 401) {
-          router.replace("/login");
-          return null;
-        }
-        if (!response.ok) throw new Error("Could not create draft");
-        return response.json();
-      })
-      .then((data) => {
-        if (!active || policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== expectedScopeKey || !data?.document) return;
-        setBackendDocumentId(data.document.id);
-        setBackendTitle(data.document.title);
-        const savedState: PolicyCraftDocumentState = { step: current.step, policy: current.policy, importedPolicy: current.importedPolicy };
-        lastSavedState.current = JSON.stringify(savedState);
-        const createdLockVersion = Number(data.document.lockVersion);
-        if (Number.isInteger(createdLockVersion) && createdLockVersion > 0) backendLockVersion.current = createdLockVersion;
-        const nextScope = workspaceScope ? { ...workspaceScope, documentId: data.document.id } : null;
-        if (nextScope) { setPolicyCraftScope(nextScope); setWorkspaceScope(nextScope); }
-        router.replace(`/builder?draft=${encodeURIComponent(data.document.id)}&orgId=${workspaceScope?.organizationId || ""}`);
-        setSaveStatus("saved");
-      })
-      .catch(() => {
-        if (active) {
-          createAttempted.current = false;
-          push("Draft storage is unavailable; your local copy is still open", "error");
-        }
+    const { policy: local, importedPolicy: reference } = useBuilder.getState();
+    const newPolicy = { ...local, responsibilities: rolesFor(start, local) };
+    const state: PolicyCraftDocumentState = { step: start === "write" ? openingStep(newPolicy) : getStepOrder(newPolicy)[0], policy: newPolicy, importedPolicy: reference };
+    try {
+      const response = await fetch(policyCraftUrl("/api/policycraft/documents", workspaceScope), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: `${newPolicy.company.name || "Untitled"} ${newPolicy.policyType} policy`, state }),
+        signal,
       });
-    return () => { active = false; controller.abort(); };
-  }, [backendDocumentId, companyLoaded, draftId, documentLoaded, hydrated, policy.policyType, push, router, selectedType, workspaceScope, setPolicyCraftScope]);
+      if (signal.aborted || !mountedRef.current) return;
+      if (response.status === 401) {
+        router.replace(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+        return;
+      }
+      const data = response.ok ? await response.json() : null;
+      if (signal.aborted || !mountedRef.current || policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== expectedScopeKey) return;
+      if (!data?.document?.id) throw new Error("Could not create draft");
+      writeWhenOpened(start === "write" ? data.document.id : null);
+      router.replace(`/builder?draft=${encodeURIComponent(data.document.id)}&orgId=${workspaceScope?.organizationId || ""}`);
+    } catch {
+      if (signal.aborted || !mountedRef.current) return;
+      startAttempt.current = null;
+      setStarting(null);
+      setStartError("The policy could not be created. Your choices are kept, so try again.");
+    }
+  };
+
+  // A task has its draft already, so its step 3 only leaves the setup.
+  const startAssignedDraft = (start: PolicyStart) => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("setup");
+    window.history.replaceState(null, "", `${url.pathname}${url.search}`);
+    if (start === "write") setStep(openingStep(policy));
+    setSetupDone(true);
+    setStarting(null);
+    if (start !== "write") return;
+    updatePolicy((current) => ({ responsibilities: rolesFor(start, current) }));
+    writePolicySections(push, { cover: createdPolicyCover });
+  };
 
   React.useEffect(() => {
     if (!backendDocumentId || !companyLoaded || !documentLoaded) return;
@@ -495,20 +594,11 @@ function BuilderClientWorkspace() {
       skipNextSave.current = false;
       return;
     }
-    const state: PolicyCraftDocumentState = { step, policy, importedPolicy };
+    const state: PolicyCraftDocumentState = { step: keptStep, policy, importedPolicy };
     const activeAutosave = draftAutosave.current;
     if (!activeAutosave) return;
-    activeAutosave.schedule(state, async (nextState) => {
-      try {
-        if (!saveDraftRef.current) throw new Error("The policy workspace is not ready to save.");
-        await saveDraftRef.current(nextState);
-      } catch (cause) {
-        if (cause instanceof Error && cause.message === "draft conflict") throw cause;
-        setSaveStatus("offline");
-        throw cause;
-      }
-    });
-  }, [backendDocumentId, backendTitle, companyLoaded, documentLoaded, draftId, importedPolicy, policy, push, step]);
+    activeAutosave.schedule(state, (nextState) => saveDraftRef.current!(nextState));
+  }, [backendDocumentId, backendTitle, companyLoaded, documentLoaded, draftId, importedPolicy, keptStep, policy, push]);
 
   React.useEffect(() => {
     if (!backendDocumentId || workspaceState !== "ready") return;
@@ -518,10 +608,13 @@ function BuilderClientWorkspace() {
 
     function currentState(): PolicyCraftDocumentState {
       const state = useBuilder.getState();
-      return { step: state.step, policy: state.policy, importedPolicy: state.importedPolicy };
+      return { step: stepToKeep(state), policy: state.policy, importedPolicy: state.importedPolicy };
     }
 
     async function flushForNavigation(force = false): Promise<void> {
+      // Sections that keep arriving would keep the policy from ever being saved.
+      stopPolicyWriting();
+      leaveSetup();
       if (saveStatus === "conflict") throw new Error("This policy changed in another window. Reload it before continuing.");
       for (let attempt = 0; attempt < 5; attempt += 1) {
         const state = currentState();
@@ -536,8 +629,17 @@ function BuilderClientWorkspace() {
       throw new Error("The policy is still changing. Wait for the save indicator, then try again.");
     }
 
+    /** For Save in the cover editor. The user stays, so the AI goes on writing. */
+    async function saveNow(): Promise<void> {
+      if (saveStatus === "conflict") throw new Error("This policy changed in another window. Reload it before continuing.");
+      if (!saveDraftRef.current) throw new Error("The policy workspace is not ready to save.");
+      const state = currentState();
+      if (JSON.stringify(state) === lastSavedState.current && !activeAutosave.hasPending() && !activeAutosave.isSaving()) return;
+      await activeAutosave.saveNow(state, (nextState) => saveDraftRef.current!(nextState));
+    }
+
     flushDraftForTaskRef.current = flushForNavigation;
-    const unregisterNavigationFlush = registerNavigationFlush(() => flushForNavigation());
+    const unregisterNavigationFlush = registerNavigationFlush(() => flushForNavigation(), saveNow, { documentId: backendDocumentId, lockVersion: () => backendLockVersion.current });
 
     const beforeUnload = (event: BeforeUnloadEvent) => {
       const stateChanged = JSON.stringify(currentState()) !== lastSavedState.current;
@@ -569,13 +671,8 @@ function BuilderClientWorkspace() {
     };
 
     const interceptInternalNavigation = (event: MouseEvent) => {
-      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const anchor = target.closest<HTMLAnchorElement>("a[href]");
-      if (!anchor || anchor.target || anchor.hasAttribute("download")) return;
-      const url = new URL(anchor.href, window.location.href);
-      if (url.origin !== window.location.origin || `${url.pathname}${url.search}${url.hash}` === `${window.location.pathname}${window.location.search}${window.location.hash}`) return;
+      const url = linkDestination(event);
+      if (!url) return;
       event.preventDefault();
       void flushForNavigation().then(() => {
         router.push(`${url.pathname}${url.search}${url.hash}`);
@@ -594,7 +691,7 @@ function BuilderClientWorkspace() {
       window.removeEventListener("popstate", interceptHistoryNavigation, true);
       document.removeEventListener("click", interceptInternalNavigation, true);
     };
-  }, [backendDocumentId, push, router, saveStatus, workspaceState]);
+  }, [backendDocumentId, inSetup, leaveSetup, push, router, saveStatus, workspaceState]);
 
   // Legacy saved policies may contain a logo but no cached palette. Keep this
   // migration alive at the builder level so it also runs on Preview/Export,
@@ -616,6 +713,7 @@ function BuilderClientWorkspace() {
     if (!Array.from(e.dataTransfer.types).includes("Files")) return;
     e.preventDefault();
     setDragOver(false);
+    if (starting) return;
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
     await uploadFile(file);
@@ -623,20 +721,28 @@ function BuilderClientWorkspace() {
 
   // Which draft this component is showing. A scope key only names user and organization,
   // so two drafts of one organization share it; the draft id tells them apart.
-  const draftIdentityRef = React.useRef({ draftId, backendDocumentId });
-  draftIdentityRef.current = { draftId, backendDocumentId };
+  // Before there is a draft, the chosen type does.
+  const identity = { draftId, backendDocumentId, type: selectedType };
+  const draftIdentityRef = React.useRef(identity);
+  draftIdentityRef.current = identity;
   const mountedRef = React.useRef(true);
   React.useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
-  const sameDraft = (before: DraftIdentity) => mountedRef.current && sameDraftIdentity(before, draftIdentityRef.current);
+  const startingRef = React.useRef(starting);
+  startingRef.current = starting;
+  /** Create waited for this document, and must not go on as if there had been none. */
+  const callOffWithoutDocument = (readFor: DraftIdentity & { type: PolicyType | null }, what: string) => {
+    if (startingRef.current && sameDraft(readFor)) callOffStart(withoutDocument(what));
+  };
+  const sameDraft = (before: DraftIdentity & { type: PolicyType | null }) => mountedRef.current && before.type === draftIdentityRef.current.type && sameDraftIdentity(before, draftIdentityRef.current);
 
   /** Sends a .docx to the parse endpoint. Resolves null when the file is rejected or the draft or workspace changed meanwhile. */
   const requestParsedPolicy = async (file: File, options: { readSdgImages?: boolean; quiet?: boolean } = {}): Promise<ImportedPolicyContext | null> => {
     const uploadScope = workspaceScope;
     const uploadScopeKey = policyCraftScopeKey(uploadScope);
-    const uploadDraft = { draftId, backendDocumentId };
+    const uploadDraft = identity;
     if (!file.name.toLowerCase().endsWith(".docx")) {
       push("Please select a .docx file", "error");
       return null;
@@ -657,13 +763,18 @@ function BuilderClientWorkspace() {
   };
 
   const uploadFile = async (file: File) => {
+    const uploadDraft = identity;
+    setDocumentsBeingRead((count) => count + 1);
     try {
       const reference = await requestParsedPolicy(file);
-      if (!reference) return;
+      if (!reference) { callOffWithoutDocument(uploadDraft, UNREAD); return; }
       setImportedPolicy(reference);
       push("Policy attached as the primary AI context. Your current fields were not changed.", "success");
     } catch (error) {
+      callOffWithoutDocument(uploadDraft, UNREAD);
       push(error instanceof Error ? error.message : "Could not parse file", "error");
+    } finally {
+      setDocumentsBeingRead((count) => count - 1);
     }
   };
 
@@ -677,10 +788,11 @@ function BuilderClientWorkspace() {
     scopeKey: string | null;
     draftId: string | null;
     backendDocumentId: string | null;
+    type: PolicyType | null;
   };
   const [pendingLoad, setPendingLoad] = React.useState<PendingLoad | null>(null);
   // A load waiting for confirmation belongs to the draft it was read for.
-  if (pendingLoad && !sameDraftIdentity(pendingLoad, { draftId, backendDocumentId })) setPendingLoad(null);
+  if (pendingLoad && (pendingLoad.type !== selectedType || !sameDraftIdentity(pendingLoad, identity))) setPendingLoad(null);
 
   /** Asks the server where each part of the document belongs. Resolves null (built-in rules) on any failure or after 40 seconds (the server gives up at 30). */
   const requestClassification = async (reference: ImportedPolicyContext): Promise<ImportClassification | null> => {
@@ -703,30 +815,39 @@ function BuilderClientWorkspace() {
 
   const loadExistingFile = async (file: File) => {
     const scopeKey = policyCraftScopeKey(workspaceScope);
-    const uploadDraft = { draftId, backendDocumentId };
+    const uploadDraft = identity;
     if (!file.name.toLowerCase().endsWith(".docx")) {
       push("Please select a .docx file", "error");
       return;
     }
     // One toast follows the whole load and stays until the confirmation dialog opens.
     const progress = push(`Reading ${file.name}…`, "info", { busy: true });
+    setDocumentsBeingRead((count) => count + 1);
     try {
       const reference = await requestParsedPolicy(file, { readSdgImages: true, quiet: true });
-      if (!reference) return;
+      if (!reference) { callOffWithoutDocument(uploadDraft, UNREAD); return; }
       updateToast(progress, "Sorting the content into sections…");
       const classification = await requestClassification(reference);
       if (!sameDraft(uploadDraft) || policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== scopeKey) return;
       const result = importedPolicyToPolicy(reference, useBuilder.getState().policy, classification);
       if (!result.report.filled.length && !result.report.custom.length) {
+        callOffWithoutDocument(uploadDraft, "No policy sections were found in the document");
         push("No policy sections found in this document. Use \"Add policy context\" instead.", "info");
         return;
       }
       setPendingLoad({ reference, result, classification, scopeKey, ...uploadDraft });
     } catch (error) {
+      callOffWithoutDocument(uploadDraft, UNREAD);
       push(error instanceof Error ? error.message : "Could not parse file", "error");
     } finally {
       dismissToast(progress);
+      setDocumentsBeingRead((count) => count - 1);
     }
+  };
+
+  const cancelLoadExisting = () => {
+    if (pendingLoad) callOffWithoutDocument(pendingLoad, "The document was not loaded");
+    setPendingLoad(null);
   };
 
   const confirmLoadExisting = () => {
@@ -738,6 +859,7 @@ function BuilderClientWorkspace() {
       push("The workspace changed while the document was read. Load it again in the current organization.", "error");
       return;
     }
+    stopPolicyWriting();
     const before = useBuilder.getState();
     const previous = { policy: before.policy, importedPolicy: before.importedPolicy };
     // Map again against the policy as it is now, in case it was edited while the dialog was open.
@@ -784,11 +906,29 @@ function BuilderClientWorkspace() {
   const [showCompanyEditor, setShowCompanyEditor] = React.useState(false);
   const [coverEditing, setCoverEditing] = React.useState(false);
 
+  React.useEffect(() => {
+    if (!inSetup || workspaceState !== "ready" || !starting || waitingFor || pendingLoad || startAttempt.current) return;
+    const timer = window.setTimeout(() => {
+      // Looked at now, because a focus area can still have been waiting for its spelling check.
+      if (starting === "write" && sectionsWithoutArea(useBuilder.getState().policy).length) {
+        setStarting(null);
+        setStartError(NO_FOCUS_AREA);
+        return;
+      }
+      const attempt = new AbortController();
+      startAttempt.current = attempt;
+      if (draftId) startAssignedDraft(starting);
+      else void createDraft(starting, attempt.signal);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  });
+  const startProblem = startError === NO_FOCUS_AREA && !sectionsWithoutArea(policy).length ? "" : startError;
+
   if (workspaceState === "loading") return <AppTransitionScreen title="Opening the policy builder" detail="Checking your organization and policy access." />;
   if (workspaceState === "error") return <main className="pc-builder-authoring mx-auto grid min-h-screen max-w-xl content-center px-5 text-center"><h1 className="font-display text-2xl font-semibold">Workspace unavailable</h1><p className="mt-2 text-sm leading-6 text-[var(--color-muted)]" role="alert">{workspaceError}</p><Link href={workspaceAccess?.homeHref || "/login"} className="mx-auto mt-5 inline-flex min-h-10 items-center rounded-lg bg-[var(--color-forest)] px-4 text-sm font-semibold text-[var(--pc-primary-text)] hover:bg-[var(--color-forest-deep)]">Return to workspace</Link></main>;
   if (workspaceState === "choose") {
-    const candidates = workspaceOrganizations.filter((organization) => !organization.deleted && (workspaceAccess?.actor.role === "admin" || !organization.expired));
-    return <main className="pc-builder-authoring mx-auto min-h-screen max-w-2xl px-5 py-12 text-[var(--color-ink)]"><Link href={workspaceAccess?.homeHref || "/"} className="text-xs font-semibold text-[var(--color-muted)] hover:text-[var(--color-forest)]">← Workspace</Link><p className="mt-8 text-[11px] font-semibold uppercase tracking-[.16em] text-[var(--color-forest)]">New policy</p><h1 className="mt-1 font-display text-3xl font-semibold">Choose an organization</h1><p className="mt-2 text-sm text-[var(--color-muted)]">Each policy belongs to one organization. You can switch organizations from the workspace after this draft is saved.</p>{candidates.length ? <ul className="mt-6 divide-y divide-[var(--color-line)] rounded-xl border border-[var(--color-line)] bg-[var(--pc-panel)]">{candidates.map((organization) => <li key={organization.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"><div className="min-w-0"><p className="truncate text-sm font-semibold">{organization.name}</p><p className="mt-0.5 text-[11px] text-[var(--color-muted)]">{organization.code} · {organizationSourceName(organization)}{organization.expired ? " · expired · admin access" : ""}</p></div><button type="button" onClick={() => router.replace(`/builder?orgId=${organization.id}`)} className="min-h-11 shrink-0 rounded-lg bg-[var(--color-forest)] px-3 text-xs font-semibold text-[var(--pc-primary-text)] hover:bg-[var(--color-forest-deep)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-forest)]">Use organization</button></li>)}</ul> : <div className="mt-6 rounded-xl border border-dashed border-[var(--color-line-2)] bg-[var(--pc-panel)] px-5 py-10 text-center"><h2 className="font-display text-lg font-semibold">No available organizations</h2><p className="mt-1 text-sm text-[var(--color-muted)]">Ask an administrator to assign an active organization to your account.</p></div>}</main>;
+    const candidates = workspaceOrganizations.filter((organization) => workspaceAccess && canMutateOrganization(workspaceAccess.actor, organization));
+    return <main className="pc-builder-authoring mx-auto min-h-screen max-w-2xl px-5 py-12 text-[var(--color-ink)]"><Link href={workspaceAccess?.homeHref || "/"} className="text-xs font-semibold text-[var(--color-muted)] hover:text-[var(--color-forest)]">← Workspace</Link><p className="mt-8 text-[11px] font-semibold uppercase tracking-[.16em] text-[var(--color-forest)]">New policy</p><h1 className="mt-1 font-display text-3xl font-semibold">Choose an organization</h1><p className="mt-2 text-sm text-[var(--color-muted)]">Each policy belongs to one organization. You can switch organizations from the workspace after this draft is saved.</p>{candidates.length ? <ul className="mt-6 divide-y divide-[var(--color-line)] rounded-xl border border-[var(--color-line)] bg-[var(--pc-panel)]">{candidates.map((organization) => <li key={organization.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"><div className="min-w-0"><p className="truncate text-sm font-semibold">{organization.name}</p><p className="mt-0.5 text-[11px] text-[var(--color-muted)]">{organization.code} · {organizationSourceName(organization)}{organization.expired ? " · Subscription expired" : ""}</p></div><button type="button" onClick={() => router.replace(`/builder?orgId=${organization.id}`)} className="min-h-11 shrink-0 rounded-lg bg-[var(--color-forest)] px-3 text-xs font-semibold text-[var(--pc-primary-text)] hover:bg-[var(--color-forest-deep)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-forest)]">Use organization</button></li>)}</ul> : <div className="mt-6 rounded-xl border border-dashed border-[var(--color-line-2)] bg-[var(--pc-panel)] px-5 py-10 text-center"><h2 className="font-display text-lg font-semibold">No available organizations</h2><p className="mt-1 text-sm text-[var(--color-muted)]">Ask an administrator to assign an active organization to your account.</p></div>}</main>;
   }
 
   if (!companyLoaded || (draftId && !documentLoaded)) return <AppTransitionScreen title={draftId ? "Opening your policy" : "Preparing a new policy"} detail={draftId ? "Loading the latest saved draft." : "Loading your company details."} />;
@@ -813,10 +953,13 @@ function BuilderClientWorkspace() {
     );
   }
 
+  if (!draftId && preparedType !== selectedType) return <AppTransitionScreen title="Preparing a new policy" detail="Loading your company details." />;
+
   // Builder chrome slots. The shell owns layout, modes, rail and footer; these
   // nodes keep the existing handlers and state.
   const taskState: "loading" | "error" | "ready" = taskContext ? "ready" : taskContextError ? "error" : "loading";
-  const taskChip = workspaceScope?.role === "manager" && (taskContext || taskContextLoading || taskContextError) ? (
+  // Every save reads the task again. A policy without one must not show the chip meanwhile: the header would jump.
+  const taskChip = workspaceScope?.role === "manager" && (taskContext || (taskContextLoading && taskId) || taskContextError) ? (
     <TaskPopover state={taskState} complete={taskContext?.status === "completed"} percentage={taskContext?.progress?.percentage ?? 0}>
       <section aria-label="Assigned task" className={`pc-builder-authoring ${styles.taskSummary} mb-4 rounded-lg border border-[var(--color-line)] bg-[var(--pc-panel)] px-3 py-2.5 sm:px-4`}>
             {taskContextLoading && !taskContext ? <p className="inline-flex items-center gap-2 text-sm text-[var(--color-muted)]" role="status"><Loader2 size={15} className="animate-spin" aria-hidden="true"/>Loading task details…</p> : null}
@@ -885,13 +1028,29 @@ function BuilderClientWorkspace() {
           e.target.value = "";
         }}
       />
-      <BuilderShell coverEditing={coverEditing} saveStatus={saveStatusLabel} policyMenu={policyMenu} taskChip={taskChip} isFirstStep={isFirst}>
-        <div key={step} className={step === "export" ? undefined : `pc-builder-authoring ${styles.stepContent}`}>
-          <StepCmp onCoverEditingChange={step === "export" ? setCoverEditing : undefined} />
-        </div>
-      </BuilderShell>
+      {inSetup ? (
+        <PolicySetupScreen
+          back={draftId
+            ? { label: "Back to my tasks", onClick: () => { void (flushDraftForTaskRef.current?.() ?? Promise.resolve()).then(() => router.push("/manager/tasks")).catch((cause) => push(cause instanceof Error ? cause.message : "Could not save this policy. Stay here and retry.", "error")); } }
+            : { label: "Back to policy type", onClick: () => { leaveSetup(); setSetupPhase("policy"); router.push(requestedOrgId ? `/builder?orgId=${requestedOrgId}` : "/builder"); } }}
+          onEditCompany={() => setShowCompanyEditor(true)}
+          onChooseContext={() => fileInputRef.current?.click()}
+          onRemoveContext={clearImportedPolicy}
+          onLoadExisting={() => loadInputRef.current?.click()}
+          onFocusBusyChange={setFocusBusy}
+          onStart={(start) => { setStartError(""); setStarting(start); }}
+          starting={starting}
+          status={startProblem ? { text: startProblem, tone: "error" } : starting ? { text: waitingFor ?? "Creating your policy…", tone: "info" } : null}
+        />
+      ) : (
+        <BuilderShell coverEditing={coverEditing} saveStatus={saveStatusLabel} policyMenu={policyMenu} taskChip={taskChip} isFirstStep={isFirst}>
+          <div key={step} className={step === "export" ? undefined : `pc-builder-authoring ${styles.stepContent}`}>
+            <StepCmp onCoverEditingChange={step === "export" ? setCoverEditing : undefined} />
+          </div>
+        </BuilderShell>
+      )}
       <Modal open={taskCompleteOpen} onClose={() => { if (!taskCompleting) setTaskCompleteOpen(false); }} title="Mark this task complete?" description="Your current policy has been saved and its progress refreshed." width={520} hideClose={taskCompleting}>
-        <div className="pc-builder-authoring">{taskContext && taskHasIncompleteProgress ? <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950"><p className="font-semibold">{taskContext.progress ? `${taskContext.progress.totalSections - taskContext.progress.filledSections} sections are still empty.` : "Saved section progress is not available yet."}</p><p className="mt-1 text-xs leading-5">The admin will see the saved section count and completion status.</p><label className="mt-3 flex items-start gap-2.5 font-medium"><input type="checkbox" checked={taskIncompleteAcknowledged} onChange={(event) => setTaskIncompleteAcknowledged(event.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--color-forest)]"/><span>I understand and want to complete the task with empty sections.</span></label></div> : <p className="text-sm text-[var(--color-ink-2)]">The admin will see this task as completed after your latest save succeeds.</p>}</div>
+        <div className="pc-builder-authoring">{taskContext && taskHasIncompleteProgress ? <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950"><p className="font-semibold">{taskContext.progress ? `${unfinishedSections} ${unfinishedSections === 1 ? "section is" : "sections are"} not finished yet.` : "Saved section progress is not available yet."}</p><p className="mt-1 text-xs leading-5">The admin will see the saved section count and completion status.</p><label className="mt-3 flex items-start gap-2.5 font-medium"><input type="checkbox" checked={taskIncompleteAcknowledged} onChange={(event) => setTaskIncompleteAcknowledged(event.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--color-forest)]"/><span>I understand and want to complete the task with unfinished sections.</span></label></div> : <p className="text-sm text-[var(--color-ink-2)]">The admin will see this task as completed after your latest save succeeds.</p>}</div>
         {taskContextError ? <p role="alert" className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900">{taskContextError}</p> : null}
         <div className="mt-5 flex flex-col-reverse justify-end gap-2 sm:flex-row"><Button variant="secondary" size="md" disabled={taskCompleting} onClick={() => setTaskCompleteOpen(false)}>Keep editing</Button><Button variant="primary" size="md" loading={taskCompleting} disabled={taskCompleting || (!!taskContext && taskHasIncompleteProgress && !taskIncompleteAcknowledged)} icon={taskCompleting ? undefined : <FileCheck2 size={14} aria-hidden="true"/>} onClick={() => void completeAssignedTask()}>{taskCompleting ? "Saving & completing…" : "Confirm completion"}</Button></div>
       </Modal>
@@ -906,7 +1065,7 @@ function BuilderClientWorkspace() {
       )}
       <Modal
         open={Boolean(pendingLoad)}
-        onClose={() => setPendingLoad(null)}
+        onClose={cancelLoadExisting}
         title="Replace this policy with the document?"
         description={pendingLoad ? pendingLoad.reference.fileName : undefined}
         width={520}
@@ -936,7 +1095,7 @@ function BuilderClientWorkspace() {
               <p className="mt-3 text-[13px] leading-relaxed text-[var(--color-ink-2)]">The SDG goals could not be read. Pick them in the SDG step.</p>
             ) : null}
             <div className="mt-5 flex flex-col-reverse justify-end gap-2 sm:flex-row">
-              <Button variant="ghost" size="md" onClick={() => setPendingLoad(null)}>Cancel</Button>
+              <Button variant="ghost" size="md" onClick={cancelLoadExisting}>Cancel</Button>
               <Button variant="primary" size="md" onClick={confirmLoadExisting}>Load policy</Button>
             </div>
           </div>
@@ -980,7 +1139,7 @@ function BuilderClientWorkspace() {
         open={showCompanyEditor}
         onClose={() => setShowCompanyEditor(false)}
         title="Edit company details"
-        description="Changes are saved to this draft automatically. Review the policy sections after editing."
+        description={inSetup ? "AI uses these details in every section." : "Changes are saved to this draft automatically. Review the policy sections after editing."}
         width={980}
         footer={<Button variant="primary" size="md" onClick={() => setShowCompanyEditor(false)}>Done</Button>}
       >

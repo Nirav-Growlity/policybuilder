@@ -91,14 +91,17 @@
 .pillWrap { position: relative; }
 .pill { display: inline-flex; min-height: 36px; align-items: center; gap: 8px; border: 1px solid var(--pc-divider); border-radius: 999px; background: var(--pc-panel); padding: 0 12px; color: var(--pc-text); font: 600 12.5px/1 var(--pc-font); font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap; transition: border-color 150ms ease, background-color 150ms ease; }
 .pill:hover, .pill[aria-expanded="true"] { border-color: var(--pc-control); background: var(--pc-inset); }
-.pill[data-tone="busy"] { border-color: color-mix(in srgb, var(--pc-brand) 45%, var(--pc-divider)); color: var(--pc-selection-text); }
+.pill[data-tone="busy"] { border-color: color-mix(in srgb, var(--pc-brand) 45%, var(--pc-divider)); color: color-mix(in srgb, var(--pc-brand) 72%, var(--pc-text)); }
 .pill[data-tone="error"] { border-color: color-mix(in srgb, var(--pc-error) 45%, var(--pc-divider)); color: var(--pc-error); }
-.pill[data-tone="done"] { color: var(--pc-selection-text); }
-.pillTrack { position: relative; width: 44px; height: 4px; overflow: hidden; border-radius: 999px; background: var(--pc-inset); }
+.pill[data-tone="done"] { color: color-mix(in srgb, var(--pc-brand) 72%, var(--pc-text)); }
+.pillCount { display: inline-grid; justify-items: start; }
+.pillCount::after { height: 0; overflow: hidden; visibility: hidden; content: attr(data-longest) / ""; }
+.pillTrack { position: relative; width: 44px; height: 4px; overflow: hidden; border-radius: 999px; background: var(--pc-divider); }
 .pillTrack > span { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--pc-brand); transition: width 400ms cubic-bezier(.22, 1, .36, 1); }
-.pillPanel { position: absolute; top: calc(100% + 8px); right: 0; z-index: 60; width: min(360px, calc(100vw - 24px)); max-height: min(440px, calc(100dvh - 96px)); overflow: auto; border: 1px solid var(--pc-divider); border-radius: 14px; background: var(--pc-panel); padding: 12px; box-shadow: 0 24px 56px -18px rgb(2 8 23 / 45%); }
-.pillHead { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 2px 4px 10px; font-size: 13.5px; }
+.pillPanel { position: absolute; top: calc(100% + 8px); z-index: 60; overflow: auto; outline: none; border: 1px solid var(--pc-divider); border-radius: 14px; background: var(--pc-panel); padding: 12px; box-shadow: 0 24px 56px -18px rgb(2 8 23 / 45%); }
+.pillHead { position: sticky; top: -12px; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: -12px -12px 0; background: var(--pc-panel); padding: 14px 16px 10px; font-size: 13.5px; }
 .pillList { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.pillGroup { margin: 0; padding: 12px 8px 4px; color: var(--pc-muted); font-size: 12px; font-weight: 600; }
 .pillList li { display: flex; align-items: center; gap: 6px; }
 .pillSop { display: flex; min-width: 0; flex: 1; flex-direction: column; align-items: flex-start; gap: 2px; border: 0; border-radius: 8px; background: transparent; padding: 7px 8px; color: var(--pc-text); font: inherit; text-align: left; cursor: pointer; }
 .pillSop:hover { background: var(--pc-inset); }
@@ -108,8 +111,9 @@
 .pillAction { display: inline-flex; min-height: 30px; flex: none; align-items: center; gap: 5px; border: 1px solid var(--pc-divider); border-radius: 8px; background: var(--pc-panel); padding: 0 9px; color: var(--pc-text); font: 600 12px/1 var(--pc-font); cursor: pointer; }
 .pillAction:hover { border-color: var(--pc-control); }
 .pillEmpty { margin: 0; padding: 4px; color: var(--pc-muted); font-size: 13px; }
-.linkButton { display: inline-flex; align-items: center; gap: 5px; border: 0; border-radius: 6px; background: transparent; padding: 4px 6px; color: var(--pc-selection-text); font: 600 12.5px/1.2 var(--pc-font); cursor: pointer; }
-.linkButton:hover { text-decoration: underline; text-underline-offset: 3px; }
+.linkButton { display: inline-flex; align-items: center; gap: 5px; border: 0; border-radius: 6px; background: transparent; padding: 4px 6px; color: color-mix(in srgb, var(--pc-brand) 72%, var(--pc-text)); font: 600 12.5px/1.2 var(--pc-font); cursor: pointer; }
+.linkButton:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
+.linkButton:disabled { cursor: default; opacity: .5; }
 
 /* ── Write: SOP header and sections ───────────────────── */
 .sopHeaderBody { padding-top: 18px; }

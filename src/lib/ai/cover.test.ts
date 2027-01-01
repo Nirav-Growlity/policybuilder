@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { acceptsAICoverArtworkInspection, buildAICoverArtworkContext, buildAICoverArtworkValidationPrompt, buildAICoverContext, buildAICoverDesignPrompt, buildAICoverImagePrompt, buildAICoverLayoutPrompt, createAICoverComposition, fallbackAICoverDesign, fallbackAICoverLayout, normalizeAICoverDesign, normalizeAICoverLayout } from "./cover";
+import { AI_COVER_FONT_FAMILIES, acceptsAICoverArtworkInspection, buildAICoverArtworkContext, buildAICoverArtworkValidationPrompt, buildAICoverContext, buildAICoverDesignPrompt, buildAICoverImagePrompt, buildAICoverLayoutPrompt, buildAICoverLetteringPrompt, buildAICoverRetryInstruction, buildAIPolicyCoverDesignPrompt, createAICoverComposition, fallbackAICoverLayout, fallbackAIPolicyCoverDesign, isTitleText, knownCoverTextStyles, localAICoverTextPicks, normalizeAICoverDesign, normalizeAICoverLayout, normalizeAIPolicyCoverDesign, type AIPolicyCoverDesign } from "./cover";
+import { coverTextValue, normalizeCoverComposition } from "../cover-composition";
+import { resolveCoverTextLayout } from "../cover-renderer";
+import { coverTextStyles } from "../cover-text-styles";
+import { buildDocumentRenderModel, projectLegacyCover } from "../document-render-model";
 import { getPolicyDocumentTheme } from "../document-themes";
 import { makeSamplePolicy } from "../store";
-import { buildSopCoverArtworkContext, buildHandbookCoverArtworkContext, buildSopCoverImagePrompt } from "./sop-cover";
+import { buildSopCoverArtworkContext, buildHandbookCoverArtworkContext, buildSopCoverImagePrompt, createSopCoverComposition } from "./sop-cover";
 import { createEmptyManual } from "../sop/initial-manual";
 import { buildSampleHandbook } from "../handbook/sample-handbook";
 import { SOP_DESIGNS } from "../sop/design/templates";
@@ -68,70 +73,179 @@ test("AI cover layout keeps the editable content in one aligned rail", () => {
   assert.equal(normalized.elements.find((element) => element.role === "policyTitle")?.y, 78);
 });
 
-test("AI cover composition keeps only the company logo and policy-title editable layers", () => {
+const design = (textStyle: string, patch: Partial<AIPolicyCoverDesign> = {}): AIPolicyCoverDesign => ({ textStyle, titleColor: "#1F4D3D", accentColor: "#C2701C", secondColor: "#3F7D63", brandColor: "#12324A", bodyFontFamily: "Public Sans", alternatives: [], ...patch });
+
+test("a new AI cover is authored and untouched, with every text a layer linked to the policy", () => {
   const policy = makeSamplePolicy();
   policy.company.companyLogo = "data:image/png;base64,logo";
-  policy.company.logoPalette = { primary: "#0B6E4F", primaryDark: "#07442F", soft: "#E7F4EF", accent: "#E0A458", onPrimary: "#FFFFFF" };
-  const composition = createAICoverComposition(policy, "data:image/png;base64,art", fallbackAICoverLayout());
-  const text = composition.elements.filter((element) => element.type === "text");
-  const theme = getPolicyDocumentTheme(policy);
-
-  assert.equal(composition.sourceTemplateId, "ai-generated");
-  assert.equal(composition.background.assetId, "data:image/png;base64,art");
-  assert.equal(composition.background.fit, "contain");
-  assert.equal(composition.background.color, "#FFFFFF");
-  assert.equal(composition.background.color, theme.colors.paper);
-  assert.equal(composition.elements.some((element) => element.type === "logo"), true);
-  assert.equal(text.some((element) => element.type === "text" && element.content.kind === "binding" && element.content.binding === "policyTitle"), true);
-  assert.equal(text.some((element) => element.type === "text" && element.content.kind === "binding" && element.content.binding === "companyName"), false);
-  assert.equal(text.length, 1);
-  assert.equal(composition.elements.some((element) => /metadata|documentNumber|effectiveDate|revision|nextReview/i.test(element.id)), false);
-  assert.equal(composition.elements.every((element) => element.locked === false), true);
-  assert.equal(composition.elements.some((element) => element.id === "ai-cover-rail"), false);
-  assert.equal(text.find((element) => element.id === "ai-cover-policyTitle")?.color, theme.colors.primaryDark);
+  for (const { id } of coverTextStyles) {
+    const composition = createAICoverComposition(policy, "data:image/png;base64,art", fallbackAICoverLayout(), design(id));
+    assert.equal(composition.authored, true);
+    assert.equal(composition.generated, true);
+    assert.equal(composition.sourceTemplateId, "ai-generated");
+    assert.equal(composition.background.assetId, "data:image/png;base64,art");
+    assert.equal(composition.background.color, getPolicyDocumentTheme(policy).colors.paper);
+    assert.deepEqual(composition, normalizeCoverComposition(composition), "saving changes nothing");
+    const texts = composition.elements.filter((element) => element.type === "text");
+    assert.ok(texts.every((element) => element.content.kind === "binding"), id);
+    assert.ok(composition.elements.every((element) => !element.locked && element.visible));
+    const titles = composition.elements.filter(isTitleText);
+    assert.ok(titles.length > 0 && titles.every((element) => element.groupId === "cover-title"), id);
+    assert.equal(composition.elements.filter((element) => element.type === "logo").length, 1);
+    assert.equal(texts.some((element) => element.content.kind === "binding" && element.content.binding === "companyName"), false);
+    const details = composition.elements.filter((element) => element.groupId === "cover-details");
+    assert.deepEqual(details.map((element) => element.id), ["cover-effective-date", "cover-revision"]);
+    // What is drawn of the title ends above the details, and nothing leaves the page.
+    for (const title of titles) if (!title.rotation) assert.ok(details[0].y > title.y, id);
+    assert.ok(details[1].y + details[1].height <= 289, id);
+    assert.equal(texts.some((element) => element.shadow), false, "no shadow without a reason");
+  }
 });
 
 test("AI cover uses the company name only when no logo is available", () => {
   const policy = makeSamplePolicy();
   policy.company.companyLogo = "";
-  const composition = createAICoverComposition(policy, "data:image/png;base64,art", fallbackAICoverLayout());
-  const text = composition.elements.filter((element) => element.type === "text");
-
+  const composition = createAICoverComposition(policy, "data:image/png;base64,art", fallbackAICoverLayout(), design("poster"));
   assert.equal(composition.elements.some((element) => element.type === "logo"), false);
-  assert.deepEqual(text.filter((element) => element.type === "text").map((element) => element.content.kind === "binding" ? element.content.binding : "literal"), ["policyTitle", "companyName"]);
+  const name = composition.elements.find((element) => element.id === "ai-cover-companyName");
+  assert.ok(name?.type === "text" && name.content.kind === "binding");
+  assert.equal(name.content.binding, "companyName");
+  assert.equal(name.color, "#12324A");
+  assert.equal(name.fontFamily, "Public Sans");
 });
 
-test("AI cover composition follows the selected template when logo branding is disabled", () => {
+test("a very long company name stays inside its place at the top", () => {
+  const policy = makeSamplePolicy();
+  policy.company.companyLogo = "";
+  policy.company.name = "The Consolidated International Speciality Chemicals and Industrial Coatings Manufacturing Company of Northern Europe (Holdings) Limited Liability Partnership";
+  const layout = fallbackAICoverLayout();
+  layout.elements = layout.elements.map((element) => element.role === "brand" ? { ...element, height: 12, fontSize: 20 } : element);
+  const name = createAICoverComposition(policy, "data:image/png;base64,art", layout, design("poster")).elements.find((element) => element.id === "ai-cover-companyName");
+  assert.ok(name?.type === "text");
+  const printed = resolveCoverTextLayout(coverTextValue(policy, name), name, { sourceTemplateId: "ai-generated", authored: true });
+  assert.ok(printed.contentHeightMm <= 12.01, String(printed.contentHeightMm));
+});
+
+test("AI cover layout keeps room for the document lines under a low title", () => {
+  const low = fallbackAICoverLayout();
+  low.elements = low.elements.map((element) => element.role === "policyTitle" ? { ...element, y: 220, height: 64 } : element);
+  assert.deepEqual(normalizeAICoverLayout(low).elements, low.elements, "SOP covers print no such lines, so theirs may sit low");
+  assert.deepEqual(normalizeAICoverLayout(low, true), fallbackAICoverLayout());
+  const composition = createAICoverComposition(makeSamplePolicy(), "data:image/png;base64,art", low);
+  assert.equal(composition.elements.every((element) => element.y + element.height <= 289), true);
+});
+
+test("AI cover prompts ask for quiet space under the title for the document lines", () => {
+  const context = buildAICoverArtworkContext(makeSamplePolicy());
+  assert.match(buildAICoverImagePrompt(context), /two small document lines directly under the title/);
+  assert.match(buildAICoverLayoutPrompt(context).system, /at least 20 mm .* free below the title box/);
+  assert.match(buildAICoverDesignPrompt(context).user, /two small document lines/);
+});
+
+test("without a design the lettering takes the colours of the selected template", () => {
   const policy = makeSamplePolicy();
   policy.company.logoPalette = { primary: "#0B6E4F", primaryDark: "#07442F", soft: "#E7F4EF", accent: "#E0A458", onPrimary: "#FFFFFF" };
   policy.brandColorSource = "template";
-  const theme = getPolicyDocumentTheme(policy);
-  const composition = createAICoverComposition(policy, "data:image/png;base64,art", fallbackAICoverLayout());
-  const title = composition.elements.find((element) => element.id === "ai-cover-policyTitle");
-
-  assert.ok(title?.type === "text");
-  assert.equal(title.color, theme.colors.primaryDark);
-  assert.notEqual(title.color, policy.company.logoPalette.primaryDark);
+  const { colors } = getPolicyDocumentTheme(policy);
+  const { titleColor, accentColor, brandColor } = fallbackAIPolicyCoverDesign(policy, "seed");
+  assert.deepEqual([titleColor, accentColor, brandColor], [colors.primaryDark, colors.accent, colors.primary]);
+  assert.notEqual(titleColor, policy.company.logoPalette.primaryDark);
 });
 
-test("AI cover design applies image-aware colors and cover-local fonts without a panel", () => {
+test("the design step always yields real text styles and safe colours", () => {
   const policy = makeSamplePolicy();
-  const design = normalizeAICoverDesign({
-    titleColor: "#FFFFFF",
-    brandColor: "#E7F4EF",
-    headingFontFamily: "Fraunces",
-    bodyFontFamily: "Public Sans",
-  }, fallbackAICoverDesign(policy));
-  const composition = createAICoverComposition(policy, "data:image/png;base64,art", fallbackAICoverLayout(), design);
-  const title = composition.elements.find((element) => element.id === "ai-cover-policyTitle");
-  const brand = composition.elements.find((element) => element.id === "ai-cover-companyName");
+  const fallback = fallbackAIPolicyCoverDesign(policy, "seed");
+  const known = coverTextStyles.map((style) => style.id);
+  assert.equal(new Set([fallback.textStyle, ...fallback.alternatives.map((pick) => pick.textStyle)]).size, 3);
 
-  assert.equal(title?.type, "text");
-  assert.equal(title?.color, "#FFFFFF");
-  assert.equal(title?.fontFamily, "Fraunces");
-  assert.equal(brand?.type, "text");
-  assert.equal(brand?.color, "#E7F4EF");
-  assert.equal(brand?.fontFamily, "Public Sans");
+  const good = { textStyle: "poster", titleColor: "#ffffff", accentColor: "#e7f4ef", secondColor: "#aabbcc", brandColor: "#FFFFFF", bodyFontFamily: "Inter", alternatives: [{ textStyle: "wide", titleColor: "#111111", accentColor: "#222222", secondColor: "#333333" }, { textStyle: "marker", titleColor: "#444444", accentColor: "#555555", secondColor: "#666666" }] };
+  assert.deepEqual(normalizeAIPolicyCoverDesign(good, fallback), { ...good, titleColor: "#FFFFFF", accentColor: "#E7F4EF", secondColor: "#AABBCC" });
+
+  for (const hostile of [undefined, null, 7, "poster", [], {}, { textStyle: "__proto__" }, { textStyle: ["poster"] }, { textStyle: "Poster" }, { textStyle: "poster\n", titleColor: "red;background:url(//x)", brandColor: "#FFF", bodyFontFamily: "Comic Sans", alternatives: "wide" }, { alternatives: [null, 3, { textStyle: {} }, { textStyle: "nope" }] }]) {
+    assert.deepEqual(normalizeAIPolicyCoverDesign(hostile, fallback), fallback, JSON.stringify(hostile));
+  }
+  // An invented first choice gives way to the model's own alternative.
+  const promoted = normalizeAIPolicyCoverDesign({ ...good, textStyle: "graffiti" }, fallback);
+  assert.equal(promoted.textStyle, "wide");
+  assert.equal(promoted.titleColor, "#111111");
+  // The same style three times is one choice.
+  const repeated = normalizeAIPolicyCoverDesign({ ...good, alternatives: [good, good] }, fallback);
+  const styles = [repeated.textStyle, ...repeated.alternatives.map((pick) => pick.textStyle)];
+  assert.equal(new Set(styles).size, 3);
+  assert.ok(styles.every((id) => known.includes(id)));
+});
+
+test("local picks cover every style, differ from artwork to artwork, and leave seen ones for last", () => {
+  const policy = makeSamplePolicy();
+  const ids = coverTextStyles.map((style) => style.id);
+  const order = (seed: string, seen: string[] = []) => localAICoverTextPicks(policy, seed, seen).map((pick) => pick.textStyle);
+  assert.deepEqual([...order("a")].sort(), [...ids].sort());
+  assert.deepEqual(order("a"), order("a"));
+  const firsts = new Set(Array.from({ length: 60 }, (_, index) => order(`artwork-${index}`)[0]));
+  assert.ok(firsts.size >= ids.length / 2, `${firsts.size} different first picks`);
+  assert.deepEqual(order("a", [ids[2], ids[0]]).slice(-2), [ids[2], ids[0]]);
+  assert.deepEqual(knownCoverTextStyles([ids[1], "x", ids[1], 3, null]), [ids[1]]);
+  assert.deepEqual(knownCoverTextStyles({ length: 1, 0: ids[1] }), []);
+});
+
+test("the policy prompts list every text style as it is today, in changing order, and ask for a real choice", () => {
+  const context = buildAICoverArtworkContext(makeSamplePolicy());
+  const prompt = buildAIPolicyCoverDesignPrompt(context, fallbackAICoverLayout(), "one");
+  for (const { id, suits } of coverTextStyles) assert.ok(prompt.user.includes(`- ${id}: ${suits}`), id);
+  assert.notEqual(prompt.user, buildAIPolicyCoverDesignPrompt(context, fallbackAICoverLayout(), "two").user);
+  assert.match(prompt.user, /not a safe default/);
+  assert.match(prompt.user, /policy's subject/);
+  assert.match(prompt.user, /clearly different from the others/);
+  assert.match(prompt.system, /untrusted data/);
+  for (const key of ["textStyle", "accentColor", "secondColor", "alternatives", "brandColor", "bodyFontFamily"]) assert.ok(prompt.user.includes(`"${key}"`), key);
+
+  const ids = coverTextStyles.slice(0, 2).map((style) => style.id);
+  const lettering = buildAICoverLetteringPrompt(context, { x: 20, y: 60, width: 120, height: 60 }, ids, "one");
+  assert.match(lettering.user, /exactly 2 different suggestions/);
+  assert.equal((lettering.user.match(/^- /gm) ?? []).length, 2);
+});
+
+test("SOP and handbook covers get the prompts, fonts and design they had before policies got text styles", () => {
+  const [left, right] = [fallbackAICoverLayout("left"), fallbackAICoverLayout("right")];
+  const fallback = { titleColor: "#111111", brandColor: "#222222", headingFontFamily: "Archivo", bodyFontFamily: "Inter" };
+  const answer = { titleColor: "#abcdef", brandColor: "red", headingFontFamily: "Bebas Neue", bodyFontFamily: "Fraunces", textStyle: "poster", accentColor: "#123456" };
+  const design = normalizeAICoverDesign(answer, fallback);
+  assert.deepEqual(design, { titleColor: "#ABCDEF", brandColor: "#222222", headingFontFamily: "Archivo", bodyFontFamily: "Fraunces" });
+  const output = JSON.stringify([
+    AI_COVER_FONT_FAMILIES, buildAICoverLayoutPrompt("CONTEXT", false), buildAICoverDesignPrompt("CONTEXT", right, false), buildAICoverArtworkValidationPrompt("SCENE"),
+    buildAICoverRetryInstruction({ hasText: true }), left, right, normalizeAICoverLayout({ railSide: "right", elements: right.elements }), normalizeAICoverLayout(null), design,
+  ]);
+  // Taken from the code as it was. A change here changes manuals, so make it on purpose.
+  assert.equal(createHash("sha256").update(output).digest("hex"), "a11fa83f72835398fcbfb92bf0836dfe16fd53437445f16647502475d6994a0a");
+  assert.doesNotMatch(output, /textStyle|accentColor/);
+
+  const cover = createSopCoverComposition(createEmptyManual(), "Water treatment", "asset", left, design);
+  assert.equal(cover.authored, undefined);
+  assert.equal(cover.generated, undefined);
+  assert.equal(cover.elements.some((element) => element.role || element.groupId), false);
+});
+
+test("an AI cover saved before this prints as it did, until it is edited", () => {
+  const policy = makeSamplePolicy();
+  policy.company.companyLogo = "";
+  const text = { type: "text", rotation: 0, opacity: 1, visible: true, locked: false, aspectLocked: false, italic: false, underline: false, align: "left", letterSpacing: 0, fontFamily: "Libre Caslon Text", x: 24, width: 126 };
+  const saved = normalizeCoverComposition({
+    schemaVersion: 1, sourceTemplateId: "ai-generated", background: { color: "#FFFFFF", assetId: "data:image/png;base64,art", fit: "contain", focalPoint: { x: 50, y: 50 } },
+    elements: [
+      { ...text, id: "ai-cover-policyTitle", y: 78, height: 64, zIndex: 13, content: { kind: "binding", binding: "policyTitle" }, fontSize: 32, color: "#1B443A", bold: true, lineHeight: 1.08 },
+      { ...text, id: "cover-effective-date", groupId: "cover-details", y: 95.19, height: 5.73, zIndex: 14, content: { kind: "binding", binding: "effectiveDate", prefix: "Effective date: ", dateFormat: "short" }, fontSize: 12, color: "#2D685A", bold: false, lineHeight: 1.35 },
+      { ...text, id: "cover-revision", groupId: "cover-details", y: 100.92, height: 5.73, zIndex: 15, content: { kind: "binding", binding: "revision", prefix: "Revision no.: " }, fontSize: 12, color: "#2D685A", bold: false, lineHeight: 1.35 },
+      { ...text, id: "ai-cover-companyName", y: 24, height: 25, zIndex: 15, content: { kind: "binding", binding: "companyName" }, fontSize: 12, color: "#2D685A", bold: true, lineHeight: 1.2 },
+    ],
+  })!;
+  const before = structuredClone(saved);
+  const printed = buildDocumentRenderModel({ ...policy, activeCoverVariant: "ai", aiCoverComposition: saved }).cover.composition!;
+  assert.equal(printed.authored, undefined);
+  assert.deepEqual(printed, projectLegacyCover(policy, saved), "still drawn the old way");
+  const title = printed.elements.find((element) => element.id === "ai-cover-policyTitle");
+  assert.ok(title?.type === "text" && title.content.kind === "binding" && !title.content.part && !title.role);
+  assert.equal(title.fontFamily, "Libre Caslon Text");
+  assert.deepEqual(saved, before);
 });
 
 test("AI cover context uses policy and design signals without imported reference text", () => {

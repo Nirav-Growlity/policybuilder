@@ -42,7 +42,7 @@
 .root :global(.pc-authoring-panel-header) > div:first-child { gap: 12px; }
 @media (max-width: 640px) {
   .root :global(.pc-authoring-panel-header) { flex-wrap: wrap; }
-  .root :global(.pc-authoring-panel-header) > div:last-child { flex-wrap: wrap; margin-left: 46px; }
+  .root :global(.pc-authoring-panel-header) > div:last-child:not(:first-child) { flex-shrink: 1; flex-wrap: wrap; margin-left: 46px; }
 }
 .root :global(.pc-authoring-panel-header) > div:first-child > span:first-child {
   display: grid;
@@ -204,12 +204,8 @@
 .iconButton[data-tone="brand"]:hover:not(:disabled) { background: var(--w-brand-soft); color: var(--pc-selection-text); }
 .iconButton[aria-pressed="true"] { color: var(--pc-selection-text); }
 
-/* Row actions stay visible for touch and keyboard, and step back for pointer users until the row is in use. */
+/* Row actions are always at full strength, so they never read as disabled. */
 .rowActions { display: flex; flex: none; align-items: center; gap: 2px; }
-@media (hover: hover) {
-  .rowActions { opacity: .5; transition: opacity 160ms ease; }
-  :is(.outlineRow, .itemRow, .roleRow, .revisionRow, .tableRow):is(:hover, :focus-within) .rowActions { opacity: 1; }
-}
 
 .check {
   display: grid;
@@ -325,15 +321,17 @@ label:active .check { transform: scale(.9); }
 /* ── Step 4: objectives ───────────────────────────────── */
 /* The area number takes the icon tile's place in the sheet header. */
 .areaNumber { color: var(--pc-selection-text); font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1; }
-.objectives { display: flex; flex-direction: column; margin: 0 0 14px; padding: 0; list-style: none; }
+.objectives { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .objective { position: relative; display: flex; align-items: flex-start; gap: 6px; border-radius: 10px; padding: 4px 4px 4px 22px; transition: background-color 160ms ease; }
 .objective::before { content: ""; position: absolute; top: 20px; left: 9px; width: 6px; height: 6px; border-radius: 999px; background: var(--pc-brand); opacity: .75; }
 .objective + .objective { margin-top: 2px; }
 .root .objectiveText.objectiveText { min-width: 0; flex: 1 1 auto; padding: 8px 10px; font-size: 14px; line-height: 1.6; resize: none; }
 .objective .rowActions { padding-top: 5px; }
-@media (hover: hover) {
-  .objective .rowActions { opacity: .45; transition: opacity 160ms ease; }
-  .objective:is(:hover, :focus-within) .rowActions { opacity: 1; }
+@media (max-width: 640px) {
+  /* The text takes the full width and its actions sit under it. */
+  .objective { flex-wrap: wrap; }
+  .root .objectiveText.objectiveText { flex-basis: 100%; }
+  .objective .rowActions { padding-top: 0; }
 }
 
 /* ── Step 5: targets table ────────────────────────────── */
@@ -341,6 +339,7 @@ label:active .check { transform: scale(.9); }
 .topicComposer { width: min(100%, 620px); }
 .tableWrap { overflow-x: auto; margin: 0 -18px -18px; border-top: 1px solid var(--w-line); }
 .table { width: 100%; min-width: 840px; border-collapse: collapse; table-layout: fixed; font-size: 13px; }
+@media (min-width: 700px) and (max-width: 900px) { .table { min-width: 0; } }
 .table th { padding: 10px 10px 8px; color: var(--pc-muted); font-size: 12px; font-weight: 600; text-align: left; white-space: nowrap; }
 .table th:first-child, .table td:first-child { padding-left: 18px; }
 .table th:last-child, .table td:last-child { padding-right: 14px; }

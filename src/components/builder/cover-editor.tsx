@@ -1,232 +1,393 @@
 "use client";
 
 import * as React from "react";
-import Moveable from "react-moveable";
-import { motion } from "motion/react";
-import { AlignCenter, AlignLeft, AlignRight, Check, ChevronDown, ChevronUp, Copy, Eye, EyeOff, GripVertical, ImagePlus, Layers, Lock, LogOut, Minus, MoreHorizontal, Plus, RotateCcw, Save, Trash2, Type, Unlock, Upload } from "lucide-react";
-import { coverDesign } from "@/lib/cover-designs";
-import { getPolicyDocumentTheme, themeBackgroundCss } from "@/lib/document-themes";
-import { pageMarginMm } from "@/lib/page-geometry";
-import { PolicyCoverPreview } from "@/components/policy/policy-preview";
-import { Modal } from "@/components/ui/modal";
-import { SelectMenu } from "@/components/ui/select-menu";
-import { cloneCoverComposition, getCoverBindingValue, isLegacyThemeGradientAsset, normalizeCoverComposition, removeLegacyThemeGradient, COVER_HEIGHT_MM, COVER_WIDTH_MM } from "@/lib/cover-composition";
-import { resolveCoverTextLayout } from "@/lib/cover-renderer";
-
-const COVER_FONTS = ["Arial", "Calibri", "Georgia", "Times New Roman", "Public Sans"].map((font) => ({ value: font, label: font }));
-import type { CoverComposition, CoverElement, Policy } from "@/lib/types";
-import { useBuilder } from "@/lib/store";
+import { Tooltip } from "radix-ui";
+import { Images, Layers, LayoutTemplate, Plus, SlidersHorizontal, X } from "lucide-react";
+import { clsx } from "clsx";
+import { toAuthoredCover } from "@/lib/authored-cover";
 import { policyCraftScopeKey, policyCraftUrl, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
-import { alignCoverElement, coverEditorReducer, coverPointSizeToPixels, createCoverEditorState, detachCoverText, duplicateCoverElement, fitA4ToViewport, moveCoverElementRelative, moveCoverElementToEdge, normalizeCoverForSave, removeCoverElement, reorderCoverElement, resizeCoverElement, screenToCover, snapElementPosition, updateCoverElement } from "./cover-editor-state";
+import { coverOrigin } from "@/lib/kept-ai-covers";
+import { knownLogoSize, measureLogo } from "@/lib/logo-artwork";
+import { savePendingChanges } from "@/lib/policycraft-navigation-flush";
+import type { CoverComposition, Policy } from "@/lib/types";
+import { coverAssetSource } from "@/components/policy/cover-layers";
+import { Canvas } from "./cover-editor/canvas";
+import { createCommands } from "./cover-editor/commands";
+import { EditorProvider, useEditor, useTools, type EditorTools } from "./cover-editor/context";
+import { LeaveDialog, ShortcutsDialog } from "./cover-editor/dialogs";
+import { standardDoc, withPrintedText } from "./cover-editor/documents";
+import { createCoverEditor, type EditorPanel } from "./cover-editor/editor-store";
+import { useCoverGround } from "./cover-editor/ground";
+import { Inspector } from "./cover-editor/inspector/inspector";
+import { createJobs } from "./cover-editor/jobs";
+import { attachKeyboard } from "./cover-editor/keyboard";
+import { createLettering } from "./cover-editor/lettering";
+import { saveBeforeBack } from "./cover-editor/leaving";
+import { AddPanel } from "./cover-editor/panels/add-panel";
+import { DesignsPanel } from "./cover-editor/panels/designs-panel";
+import { LayersPanel } from "./cover-editor/panels/layers-panel";
+import { UploadsPanel } from "./cover-editor/panels/uploads-panel";
+import type { PolicyValues } from "./cover-editor/policy-values";
+import type { PlacedAsset } from "./cover-editor/starters";
+import { keepStored } from "./cover-editor/storing";
+import { TopBar } from "./cover-editor/top-bar";
+import { uploadCoverImage } from "./cover-editor/uploads";
+import { createView } from "./cover-editor/view";
+import { chosenFields, coverFields, createCoverWriter, sameDoc, settledComposition, type CoverDoc, type CoverSlot, type CoverSnapshot } from "./cover-editor-state";
+import { coverSaveStatus, SaveStatusContext, type Storing } from "./save-status";
+import styles from "./cover-editor/cover-editor.module.css";
 
-type CoverTemplateSummary = { id: string; name: string; composition?: CoverComposition };
-type AutosaveStatus = "idle" | "saving" | "saved" | "offline";
-type Panel = "tools" | "properties" | "layers" | "templates";
+/** The standard cover as layers, for a policy without a cover of its own. */
+export const createInitialCoverComposition = (policy: Policy): CoverComposition => toAuthoredCover(policy);
+/** Any saved cover, ready to edit. */
+export const prepareCoverEditorComposition = (policy: Policy, composition?: CoverComposition): CoverComposition => toAuthoredCover(policy, composition);
 
-export function createInitialCoverComposition(policy: Policy): CoverComposition {
-  const theme = getPolicyDocumentTheme(policy);
-  const design = coverDesign(theme.layout.cover);
-  const color = theme.colors.paper || "#FFFFFF";
-  const printMargin = pageMarginMm(theme.pageBorder);
-  const contentX = printMargin;
-  const contentWidth = COVER_WIDTH_MM - contentX * 2;
-  const titleY = printMargin + 10 + 7 + design.spaceMm + (design.rule === "top" ? 9 : 0);
-  const backgroundAsset = theme.background.kind === "gradient"
-    ? `data:image/svg+xml;base64,${btoa(`<svg xmlns="http://www.w3.org/2000/svg" width="210" height="297" viewBox="0 0 210 297"><defs><linearGradient id="page-wash" x1="0" y1="0" x2="${theme.background.direction === "horizontal" ? 1 : theme.background.direction === "vertical" ? 0 : 1}" y2="${theme.background.direction === "horizontal" ? 0 : theme.background.direction === "vertical" ? 1 : 1}"><stop offset="0" stop-color="${theme.background.from}"/><stop offset="1" stop-color="${theme.background.to}"/></linearGradient></defs><rect width="210" height="297" fill="url(#page-wash)"/></svg>`)}`
-    : undefined;
-  const ruleAsset = `data:image/svg+xml;base64,${btoa(`<svg xmlns="http://www.w3.org/2000/svg" width="100" height="1" viewBox="0 0 100 1"><rect width="100" height="1" fill="${theme.colors.line}"/></svg>`)}`;
-  const label = (id: string, text: string, x: number, y: number, zIndex: number) => ({ id, type: "text" as const, x, y, width: 91, height: 8, rotation: 0, opacity: 1, zIndex, visible: true, locked: false, aspectLocked: false, content: { kind: "literal" as const, text }, fontFamily: theme.defaults.typography.fontFamily, fontSize: 7.5, color: theme.colors.muted, bold: false, italic: false, underline: false, align: "left" as const, lineHeight: 1, letterSpacing: 0.6 });
-  return normalizeCoverComposition({ schemaVersion: 1, sourceTemplateId: theme.id, background: { color, ...(backgroundAsset ? { assetId: backgroundAsset } : {}), fit: "cover", focalPoint: { x: 50, y: 50 } }, elements: [
-    { id: "cover-policy-title", type: "text" as const, x: contentX, y: titleY, width: contentWidth, height: 60, rotation: 0, opacity: 1, zIndex: 10, visible: true, locked: false, aspectLocked: false, content: { kind: "binding" as const, binding: "policyTitle" as const }, fontFamily: theme.defaults.typography.headingFontFamily || theme.defaults.typography.fontFamily, fontSize: design.titlePt, color: theme.colors.primary, bold: false, italic: false, underline: false, align: design.align as "left" | "center" | "right", lineHeight: 1.16, letterSpacing: -0.025 },
-    { id: "cover-company-name", type: "text" as const, x: contentX, y: printMargin + 10, width: contentWidth, height: 18, rotation: 0, opacity: 1, zIndex: 11, visible: true, locked: false, aspectLocked: false, content: { kind: "binding" as const, binding: "companyName" as const }, fontFamily: theme.defaults.typography.fontFamily, fontSize: 12, color: theme.colors.muted, bold: true, italic: false, underline: false, align: design.align as "left" | "center" | "right", lineHeight: 1.5, letterSpacing: 0 },
-    { id: "cover-metadata-rule", type: "image" as const, assetId: ruleAsset, x: contentX, y: 239, width: contentWidth, height: 1, rotation: 0, opacity: 1, zIndex: 8, visible: true, locked: true, aspectLocked: false, fit: "contain" as const, focalPoint: { x: 50, y: 50 }, altText: "Metadata divider" },
-    label("cover-document-number-label", "DOCUMENT NO.", contentX, 246, 16),
-    label("cover-effective-date-label", "EFFECTIVE DATE", contentX + 103, 246, 17),
-    label("cover-revision-label", "REVISION", contentX, 261, 18),
-    label("cover-next-review-label", "NEXT REVIEW", contentX + 103, 261, 19),
-    { id: "cover-effective-date", type: "text" as const, x: contentX, y: 255, width: 91, height: 12, rotation: 0, opacity: 1, zIndex: 12, visible: true, locked: false, aspectLocked: false, content: { kind: "binding" as const, binding: "effectiveDate" as const }, fontFamily: theme.defaults.typography.fontFamily, fontSize: 10, color: theme.colors.ink, bold: false, italic: false, underline: false, align: "left" as const, lineHeight: 1.2, letterSpacing: 0 },
-    { id: "cover-document-number", type: "text" as const, x: contentX, y: 270, width: 91, height: 10, rotation: 0, opacity: 1, zIndex: 13, visible: true, locked: false, aspectLocked: false, content: { kind: "binding" as const, binding: "documentNumber" as const }, fontFamily: theme.defaults.typography.fontFamily, fontSize: 10, color: theme.colors.ink, bold: false, italic: false, underline: false, align: "left" as const, lineHeight: 1.2, letterSpacing: 0 },
-    { id: "cover-revision", type: "text" as const, x: contentX + 103, y: 270, width: 91, height: 10, rotation: 0, opacity: 1, zIndex: 14, visible: true, locked: false, aspectLocked: false, content: { kind: "binding" as const, binding: "revision" as const }, fontFamily: theme.defaults.typography.fontFamily, fontSize: 10, color: theme.colors.ink, bold: false, italic: false, underline: false, align: "left" as const, lineHeight: 1.2, letterSpacing: 0 },
-    { id: "cover-next-review", type: "text" as const, x: contentX + 103, y: 255, width: 91, height: 12, rotation: 0, opacity: 1, zIndex: 15, visible: true, locked: false, aspectLocked: false, content: { kind: "binding" as const, binding: "nextReview" as const }, fontFamily: theme.defaults.typography.fontFamily, fontSize: 10, color: theme.colors.ink, bold: false, italic: false, underline: false, align: "left" as const, lineHeight: 1.2, letterSpacing: 0 },
-  ] })!;
+export type CoverEditorProps = {
+  policy: Policy;
+  slot: CoverSlot;
+  /** The cover to open; without one it starts from the template's own cover. */
+  composition?: CoverComposition;
+  /** `composition` is what the policy has now, not a cover from the library. */
+  stored: boolean;
+  /**
+   * Called with every change, and every now and then while one is in progress; the caller stores it.
+   * `change` gives the cover fields to change on the policy as it is by then.
+   * `values` are the policy's own details changed from here, empty while there are none.
+   */
+  onWrite: (change: (current: CoverSnapshot) => Partial<CoverSnapshot>, values: PolicyValues) => void;
+  onClose: () => void;
+  /** Where closing leads, for the name of the back button. */
+  backTo?: "design" | "review";
+};
+
+const PANELS: { id: EditorPanel; label: string; icon: typeof Plus }[] = [
+  { id: "designs", label: "Designs", icon: LayoutTemplate },
+  { id: "add", label: "Add", icon: Plus },
+  { id: "uploads", label: "Uploads", icon: Images },
+  { id: "layers", label: "Layers", icon: Layers },
+  { id: "edit", label: "Edit", icon: SlidersHorizontal },
+];
+
+// Keep in sync with cover-editor.module.css.
+const COMPACT_QUERY = "(max-width: 1099px)";
+const subscribeCompact = (callback: () => void) => {
+  const media = window.matchMedia(COMPACT_QUERY);
+  media.addEventListener("change", callback);
+  return () => media.removeEventListener("change", callback);
+};
+const useCompact = () => React.useSyncExternalStore(subscribeCompact, () => window.matchMedia(COMPACT_QUERY).matches, () => false);
+
+const askForLettering = (body: string, signal: AbortSignal) =>
+  fetch(policyCraftUrl("/api/policycraft/ai-cover/text-style"), { method: "POST", headers: { "Content-Type": "application/json" }, body, signal, cache: "no-store" });
+
+const currentScopeKey = () => policyCraftScopeKey(usePolicyCraftScope.getState().scope);
+
+function openingDoc(policy: Policy, slot: CoverSlot, composition?: CoverComposition): CoverDoc {
+  if (!composition) return standardDoc(policy, slot);
+  const opened = withPrintedText(policy, toAuthoredCover(policy, composition));
+  // The policy finds the edited cover back by the one it was made from, whatever happens to its picture here.
+  return { slot, standard: false, composition: settledComposition(slot === "ai" ? { ...opened, madeFrom: coverOrigin(composition) } : opened) };
 }
 
-const GENERATED_COVER_ELEMENT_IDS = ["cover-policy-title", "cover-company-name", "cover-effective-date", "cover-document-number", "cover-revision", "cover-next-review"] as const;
-const COVER_PREVIEW_FURNITURE_IDS = ["cover-metadata-rule", "cover-document-number-label", "cover-effective-date-label", "cover-revision-label", "cover-next-review-label"] as const;
-
-export function prepareCoverEditorComposition(policy: Policy, initialComposition?: CoverComposition): CoverComposition {
-  const normalized = initialComposition ? normalizeCoverComposition(initialComposition) : undefined;
-  if (!normalized) return createInitialCoverComposition(policy);
-  const existingIds = new Set(normalized.elements.map((element) => element.id));
-  const isGeneratedCover = GENERATED_COVER_ELEMENT_IDS.every((id) => existingIds.has(id)) && normalized.sourceTemplateId !== "custom";
-  const theme = getPolicyDocumentTheme(policy);
-  const cleaned = isGeneratedCover && theme.background.kind === "solid" && isLegacyThemeGradientAsset(normalized.background.assetId)
-    ? removeLegacyThemeGradient(normalized)
-    : normalized;
-  if (!isGeneratedCover) return cleaned;
-  const defaults = createInitialCoverComposition(policy);
-  const cleanedIds = new Set(cleaned.elements.map((element) => element.id));
-  const missingFurniture = defaults.elements.filter((element) => COVER_PREVIEW_FURNITURE_IDS.includes(element.id as typeof COVER_PREVIEW_FURNITURE_IDS[number]) && !cleanedIds.has(element.id));
-  return missingFurniture.length ? normalizeCoverComposition({ ...cleaned, elements: [...cleaned.elements, ...missingFurniture] }) || cleaned : cleaned;
+/** Keeps the page's pixels at hand, for text that a longer title pushes to another part of a picture. */
+function PagePixels() {
+  const { editor, assetScope } = useTools();
+  const policy = useEditor((state) => state.policy);
+  const composition = useEditor((state) => state.history.present.composition);
+  const { ground } = useCoverGround(policy, composition, assetScope, { layers: true });
+  React.useEffect(() => { editor.setGround(ground); }, [editor, ground]);
+  return null;
 }
 
-function readImage(file: File): Promise<string> { return new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(new Error("Could not read image")); reader.readAsDataURL(file); }); }
-function isSupportedImage(file: File): boolean { return /^image\/(png|jpeg|webp)$/.test(file.type) && file.size <= 10 * 1024 * 1024; }
+/** What Discard goes back to: the start, or the last time the user saved. */
+type Baseline = { doc: CoverDoc; stored: boolean; saved: boolean };
 
-export type CoverEditorProps = { initialComposition?: CoverComposition; onSave: (composition: CoverComposition) => void; onCancel: () => void; onDraftChange?: (composition: CoverComposition) => void; policy?: Policy; onReady?: () => void };
-const ZOOM_LEVELS = [0.75, 1, 1.25, 1.5, 2] as const;
-
-export function CoverEditor({ initialComposition, onSave, onCancel, onDraftChange, policy: suppliedPolicy, onReady }: CoverEditorProps) {
-  const storePolicy = useBuilder((state) => state.policy);
-  const policy = suppliedPolicy ?? storePolicy;
+/** The standard cover is laid out around the logo as it prints, so the logo's shape is read before anything is placed. */
+function useLogoShape(companyLogo: string | undefined): "reading" | "slow" | "ready" {
   const scope = usePolicyCraftScope((state) => state.scope);
-  const scopeKey = policyCraftScopeKey(scope);
-  const [openingComposition] = React.useState(() => prepareCoverEditorComposition(policy, initialComposition));
-  const [editor, dispatch] = React.useReducer(coverEditorReducer, openingComposition, createCoverEditorState);
-  const [selectedId, setSelectedId] = React.useState<string | null>(null);
-  const [editingId, setEditingId] = React.useState<string | null>(null);
-  const [zoom, setZoom] = React.useState<number | "fit">("fit");
-  const [workspace, setWorkspace] = React.useState({ width: 520, height: 735 });
-  const [activePanel, setActivePanel] = React.useState<Panel>("properties");
-  const [panelOpen, setPanelOpen] = React.useState(false);
-  const [showGuides, setShowGuides] = React.useState(false);
-  const [showGrid, setShowGrid] = React.useState(false);
-  const [snapEnabled, setSnapEnabled] = React.useState(true);
-  const [previewMode, setPreviewMode] = React.useState(false);
-  const [autosaveStatus, setAutosaveStatus] = React.useState<AutosaveStatus>("idle");
-  const [library, setLibrary] = React.useState<CoverTemplateSummary[]>([]);
-  const [libraryScopeKey, setLibraryScopeKey] = React.useState<string | null>(null);
-  const [templateDialog, setTemplateDialog] = React.useState(false);
-  const [templateName, setTemplateName] = React.useState("");
-  const [templateError, setTemplateError] = React.useState("");
-  const [discardOpen, setDiscardOpen] = React.useState(false);
-  const [activeGuides, setActiveGuides] = React.useState<{ axis: "x" | "y"; value: number }[]>([]);
-  const centerRef = React.useRef<HTMLDivElement>(null);
-  const nodeRefs = React.useRef(new Map<string, HTMLElement>());
-  const [canvasNode, setCanvasNode] = React.useState<HTMLDivElement | null>(null);
-  const [selectedNode, setSelectedNode] = React.useState<HTMLElement | null>(null);
-  const draftRef = React.useRef(editor.draft);
-  const gestureBefore = React.useRef<CoverComposition | null>(null);
-  const editingBefore = React.useRef<CoverComposition | null>(null);
-  const inspectorTextBefore = React.useRef<CoverComposition | null>(null);
-  const selected = editor.draft.elements.find((element) => element.id === selectedId);
-  const dirty = JSON.stringify(editor.draft) !== JSON.stringify(openingComposition);
-  const pageWidth = zoom === "fit" ? workspace.width : COVER_WIDTH_MM * zoom * 3.779527559;
-  const pageHeight = pageWidth * COVER_HEIGHT_MM / COVER_WIDTH_MM;
-  const scale = pageWidth / COVER_WIDTH_MM;
-  const resolvedTheme = getPolicyDocumentTheme(policy);
-  const pageBackground = themeBackgroundCss(resolvedTheme.background);
-  const border = resolvedTheme.pageBorder;
-  const borderInset = border.insetMm * scale;
-  const borderWidth = Math.max(1, border.widthPt * (96 / 72) * scale);
+  const source = coverAssetSource(companyLogo, scope);
+  const [shape, setShape] = React.useState<"reading" | "slow" | "ready">(() => typeof window === "undefined" || !source || knownLogoSize(source) ? "ready" : "reading");
+  const ready = shape === "ready";
+  React.useEffect(() => {
+    if (ready || !source) return undefined;
+    let open = true;
+    const finish = () => { if (open) setShape("ready"); };
+    // A logo that is slow to load does not keep the editor closed.
+    const timers = [setTimeout(() => setShape("slow"), 300), setTimeout(finish, 2000)];
+    void measureLogo(source).then(finish, finish);
+    return () => { open = false; timers.forEach(clearTimeout); };
+  }, [ready, source]);
+  return shape;
+}
 
-  React.useEffect(() => { onReady?.(); }, [onReady]);
-  React.useEffect(() => { draftRef.current = editor.draft; }, [editor.draft]);
-  React.useEffect(() => { const update = () => { const rect = centerRef.current?.getBoundingClientRect(); const width = Math.max(280, (rect?.width ?? window.innerWidth) - 48); const height = Math.max(420, (rect?.height ?? window.innerHeight) - 48); const fit = fitA4ToViewport(width, height, 24); setWorkspace({ width: fit * COVER_WIDTH_MM, height: fit * COVER_HEIGHT_MM }); }; update(); const observer = centerRef.current ? new ResizeObserver(update) : null; if (centerRef.current && observer) observer.observe(centerRef.current); window.addEventListener("resize", update); return () => { observer?.disconnect(); window.removeEventListener("resize", update); }; }, []);
-  React.useEffect(() => { let active = true; fetch(policyCraftUrl("/api/policycraft/cover-templates", scope), { cache: "no-store" }).then((response) => response.ok ? response.json() : null).then((body: { templates?: CoverTemplateSummary[] } | null) => { if (active) { setLibrary(body?.templates || []); setLibraryScopeKey(scopeKey); } }).catch(() => { if (active) { setLibrary([]); setLibraryScopeKey(scopeKey); } }); return () => { active = false; }; }, [scope, scopeKey]);
-  const scopedLibrary = libraryScopeKey === scopeKey ? library : [];
-  React.useEffect(() => { setSelectedNode(selectedId ? nodeRefs.current.get(selectedId) || null : null); }, [selectedId, editor.draft.elements, editingId]);
-  React.useEffect(() => { if (!dirty || !onDraftChange) return; const timer = window.setTimeout(() => { setAutosaveStatus("saving"); try { onDraftChange(cloneCoverComposition(editor.draft)); setAutosaveStatus("saved"); } catch { setAutosaveStatus("offline"); } }, 700); return () => window.clearTimeout(timer); }, [dirty, editor.draft, onDraftChange]);
+export function CoverEditor(props: CoverEditorProps) {
+  const shape = useLogoShape(props.policy.company.companyLogo);
+  if (shape === "ready") return <OpenCoverEditor {...props} />;
+  return shape === "slow" ? <p role="status" className="p-6 text-[13px] text-[var(--pc-muted)]">Opening the cover…</p> : null;
+}
 
-  const applyDraft = React.useCallback((draft: CoverComposition) => { draftRef.current = draft; dispatch({ type: "apply", draft }); }, []);
-  const transientDraft = React.useCallback((draft: CoverComposition) => { draftRef.current = draft; dispatch({ type: "transient", draft }); }, []);
-  const updateElement = React.useCallback((id: string, patch: Partial<CoverElement>, transient = false) => { const next = updateCoverElement(draftRef.current, id, patch); (transient ? transientDraft : applyDraft)(next); }, [applyDraft, transientDraft]);
-  const updateBackground = React.useCallback((patch: Partial<CoverComposition["background"]>) => applyDraft({ ...draftRef.current, background: { ...draftRef.current.background, ...patch } }), [applyDraft]);
-  const beginGesture = React.useCallback(() => { gestureBefore.current = cloneCoverComposition(draftRef.current); setActiveGuides([]); }, []);
-  const endGesture = React.useCallback(() => { if (gestureBefore.current) dispatch({ type: "commit", before: gestureBefore.current, draft: draftRef.current }); gestureBefore.current = null; setActiveGuides([]); }, []);
-  const beginTextEdit = React.useCallback((id: string) => { editingBefore.current = cloneCoverComposition(draftRef.current); setSelectedId(id); setEditingId(id); }, []);
-  const commitTextEdit = React.useCallback(() => { if (editingBefore.current) dispatch({ type: "commit", before: editingBefore.current, draft: draftRef.current }); editingBefore.current = null; setEditingId(null); }, []);
-  const cancelTextEdit = React.useCallback(() => { if (editingBefore.current) { draftRef.current = editingBefore.current; dispatch({ type: "transient", draft: editingBefore.current }); } editingBefore.current = null; setEditingId(null); }, []);
-  const beginInspectorTextEdit = React.useCallback(() => { if (!inspectorTextBefore.current) inspectorTextBefore.current = cloneCoverComposition(draftRef.current); }, []);
-  const commitInspectorTextEdit = React.useCallback(() => { if (inspectorTextBefore.current) dispatch({ type: "commit", before: inspectorTextBefore.current, draft: draftRef.current }); inspectorTextBefore.current = null; }, []);
-  const addText = () => { const id = `text-${Date.now()}`; applyDraft({ ...draftRef.current, elements: [...draftRef.current.elements, { id, type: "text", x: 24, y: 150, width: 150, height: 20, rotation: 0, opacity: 1, zIndex: draftRef.current.elements.length + 10, visible: true, locked: false, aspectLocked: false, content: { kind: "literal", text: "New text" }, fontFamily: "Arial", fontSize: 16, color: "#1D2822", bold: false, italic: false, underline: false, align: "left", lineHeight: 1.2, letterSpacing: 0 }] }); beginTextEdit(id); };
-  const addLogo = () => { if (!policy.company.companyLogo || draftRef.current.elements.some((element) => element.type === "logo")) return; const id = `logo-${Date.now()}`; applyDraft({ ...draftRef.current, elements: [...draftRef.current.elements, { id, type: "logo", x: 24, y: 24, width: 48, height: 24, rotation: 0, opacity: 1, zIndex: draftRef.current.elements.length + 10, visible: true, locked: false, aspectLocked: true, fit: "contain", focalPoint: { x: 50, y: 50 }, altText: "Company logo" }] }); setSelectedId(id); };
-  const addImage = async (file: File) => { if (!isSupportedImage(file)) return; const uploadScope = scope; const uploadScopeKey = scopeKey; const dataUrl = await readImage(file); if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== uploadScopeKey) return; let assetId = dataUrl; try { const form = new FormData(); form.append("file", file); const response = await fetch(policyCraftUrl("/api/policycraft/cover-assets", uploadScope), { method: "POST", body: form, cache: "no-store" }); if (response.ok) assetId = (await response.json() as { asset?: { id?: string } }).asset?.id || dataUrl; } catch { /* local fallback */ } if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== uploadScopeKey) return; const id = `image-${Date.now()}`; applyDraft({ ...draftRef.current, elements: [{ id, type: "image", assetId, x: 0, y: 0, width: COVER_WIDTH_MM, height: COVER_HEIGHT_MM, rotation: 0, opacity: 1, zIndex: 0, visible: true, locked: false, aspectLocked: true, fit: "cover", focalPoint: { x: 50, y: 50 }, altText: file.name.slice(0, 180) }, ...draftRef.current.elements.map((element) => ({ ...element, zIndex: element.zIndex + 1 }))] }); setSelectedId(id); };
-  const replaceAsset = async (file: File) => { if (!selected || (selected.type !== "image" && selected.type !== "logo") || !isSupportedImage(file)) return; updateElement(selected.id, { assetId: await readImage(file) }); };
-  const replaceBackground = async (file: File) => { if (isSupportedImage(file)) updateBackground({ assetId: await readImage(file) }); };
-  const remove = React.useCallback(() => { if (!selectedId) return; applyDraft(removeCoverElement(draftRef.current, selectedId)); setSelectedId(null); setEditingId(null); }, [applyDraft, selectedId]);
-  const duplicate = () => { if (!selectedId) return; const id = `${selectedId}-copy-${Date.now()}`; applyDraft(duplicateCoverElement(draftRef.current, selectedId, id)); setSelectedId(id); };
-  const moveLayer = (id: string, direction: -1 | 1) => applyDraft(reorderCoverElement(draftRef.current, id, direction));
-  const moveToEdge = (edge: "back" | "front") => { if (selectedId) applyDraft(moveCoverElementToEdge(draftRef.current, selectedId, edge)); };
-  const alignSelected = (horizontal?: "left" | "center" | "right", vertical?: "top" | "middle" | "bottom") => { if (!selected) return; applyDraft(alignCoverElement(draftRef.current, selected.id, horizontal, vertical)); };
-  const changeSelected = (patch: Partial<CoverElement>) => { if (!selected) return; if (patch.width !== undefined || patch.height !== undefined) { applyDraft(resizeCoverElement(draftRef.current, selected.id, { x: patch.x ?? selected.x, y: patch.y ?? selected.y, width: patch.width ?? selected.width, height: patch.height ?? selected.height })); return; } updateElement(selected.id, patch); };
-  const resetToTemplate = () => { const next = createInitialCoverComposition(policy); draftRef.current = next; dispatch({ type: "reset", draft: next }); setSelectedId(null); setEditingId(null); };
-  const applyTemplate = (composition: CoverComposition) => { const next = cloneCoverComposition(composition); draftRef.current = next; dispatch({ type: "reset", draft: next }); setSelectedId(null); setEditingId(null); };
-  const saveTemplate = async () => { const name = templateName.trim(); if (!name) return; const saveScope = scope; const saveScopeKey = scopeKey; const composition = normalizeCoverComposition(draftRef.current); const response = await fetch(policyCraftUrl("/api/policycraft/cover-templates", saveScope), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, composition, policyType: composition?.sourceTemplateId === "ai-generated" ? policy.policyType : undefined }), cache: "no-store" }); if (!response.ok) { if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) === saveScopeKey) setTemplateError("Could not save this cover template."); return; } const body = await response.json() as { id?: string }; if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== saveScopeKey) return; setTemplateDialog(false); setTemplateName(""); setTemplateError(""); if (body.id) { setLibrary((items) => [{ id: body.id!, name, composition: composition ? cloneCoverComposition(composition) : undefined }, ...items]); setLibraryScopeKey(saveScopeKey); } };
-  const requestCancel = () => { if (dirty) setDiscardOpen(true); else onCancel(); };
-  const discard = () => { draftRef.current = cloneCoverComposition(openingComposition); if (onDraftChange) onDraftChange(cloneCoverComposition(openingComposition)); setDiscardOpen(false); onCancel(); };
-  const save = React.useCallback(() => onSave(normalizeCoverForSave(draftRef.current)), [onSave]);
-  const undo = React.useCallback(() => { const previous = editor.history.at(-1); if (!previous) return; draftRef.current = cloneCoverComposition(previous); dispatch({ type: "undo" }); }, [editor.history]);
-  const redo = React.useCallback(() => { const next = editor.future[0]; if (!next) return; draftRef.current = cloneCoverComposition(next); dispatch({ type: "redo" }); }, [editor.future]);
-  const nudge = React.useCallback((dx: number, dy: number) => { if (!selected || selected.locked) return; updateElement(selected.id, { x: selected.x + dx, y: selected.y + dy }); }, [selected, updateElement]);
-  const togglePanel = (panel: Panel) => { setActivePanel(panel); setPanelOpen((open) => !open || activePanel !== panel); };
-  const registerNode = React.useCallback((id: string, node: HTMLElement | null) => {
-    if (node) nodeRefs.current.set(id, node);
-    else nodeRefs.current.delete(id);
+function OpenCoverEditor({ policy, slot, composition, stored, onWrite, onClose, backTo = "review" }: CoverEditorProps) {
+  const scope = usePolicyCraftScope((state) => state.scope);
+  const [opening] = React.useState(() => openingDoc(policy, slot, composition));
+  const [baseline, setBaseline] = React.useState<Baseline>({ doc: opening, stored: stored && (slot === "manual" || Boolean(composition)), saved: false });
+  const [storing, setStoring] = React.useState<Storing>("done");
+  const [finishing, setFinishing] = React.useState(false);
+  const [recent, setRecent] = React.useState<PlacedAsset[]>([]);
+  const [dialog, setDialog] = React.useState<"shortcuts" | "leave" | null>(null);
+
+  const latest = React.useRef({ baseline, onWrite });
+  React.useLayoutEffect(() => { latest.current = { baseline, onWrite }; });
+
+  const [{ editor, view, commands, lettering, writer, jobs }] = React.useState(() => {
+    const wide = typeof window !== "undefined" && window.matchMedia("(min-width: 1240px)").matches;
+    const editor = createCoverEditor({ doc: opening, policy, panel: wide ? "designs" : null });
+    return { editor, view: createView(editor), commands: createCommands(editor, currentScopeKey), lettering: createLettering(editor, currentScopeKey, askForLettering), writer: createCoverWriter(), jobs: createJobs() };
+  });
+
+  React.useEffect(() => { editor.updatePolicy(policy); }, [editor, policy]);
+  React.useEffect(() => lettering.watch(), [lettering]);
+  // Work is stored as it happens, so leaving in any way loses nothing.
+  React.useEffect(() => {
+    const { flush, stop } = keepStored(editor, (doc) => {
+      const { baseline: from, onWrite: write } = latest.current;
+      write((covers) => writer.write(covers, sameDoc(doc, from.doc) ? {} : coverFields(doc)), editor.valuesOf(doc));
+    });
+    const stopBack = saveBeforeBack(window, { flush, onFailure: (cause) => editor.notify(cause instanceof Error ? cause.message : "Could not save this policy. Stay here and try again.", "error") });
+    // The builder warns about unsaved work in its own listener, so the last words must be stored before that runs.
+    window.addEventListener("beforeunload", flush, true);
+    return () => {
+      stopBack();
+      window.removeEventListener("beforeunload", flush, true);
+      // Typing or a slider still in progress is part of the work too.
+      editor.rest();
+      stop();
+    };
+  }, [editor, writer]);
+
+  const open = React.useRef(true);
+  React.useEffect(() => {
+    open.current = true;
+    return () => { open.current = false; };
   }, []);
 
-  React.useEffect(() => { const key = (event: KeyboardEvent) => { if (event.defaultPrevented || document.querySelector('[role="dialog"][aria-modal="true"]')) return; const target = event.target as HTMLElement; const editing = target.tagName === "TEXTAREA" || target.isContentEditable || target.tagName === "INPUT" || target.tagName === "SELECT"; if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); if (!editing && dirty) save(); return; } if (editing) { if (event.key === "Escape" && (target.tagName === "TEXTAREA" || target.isContentEditable)) { event.preventDefault(); cancelTextEdit(); } return; } if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") { event.preventDefault(); if (event.shiftKey) redo(); else undo(); return; } if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") { event.preventDefault(); redo(); return; } if (event.key === "Escape") { event.preventDefault(); setSelectedId(null); return; } if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); remove(); return; } if (event.key === "Enter" || event.key === "F2") { if (selected?.type === "text" && selected.content.kind === "literal") { event.preventDefault(); beginTextEdit(selected.id); } return; } const amount = event.shiftKey ? 5 : 1; if (event.key === "ArrowLeft") { event.preventDefault(); nudge(-amount, 0); } if (event.key === "ArrowRight") { event.preventDefault(); nudge(amount, 0); } if (event.key === "ArrowUp") { event.preventDefault(); nudge(0, -amount); } if (event.key === "ArrowDown") { event.preventDefault(); nudge(0, amount); } }; window.addEventListener("keydown", key); return () => window.removeEventListener("keydown", key); }, [beginTextEdit, cancelTextEdit, dirty, nudge, redo, remove, save, selected, undo]);
+  const changed = () => !sameDoc(editor.get().history.present, baseline.doc);
 
-  const openPanel = (panel: Panel) => { setActivePanel(panel); setPanelOpen(true); };
-  const renderPanel = (panel: Panel) => panel === "tools" ? <ToolsPanel onAddText={addText} onAddLogo={addLogo} onAddImage={(file) => void addImage(file)} canAddLogo={Boolean(policy.company.companyLogo) && !editor.draft.elements.some((element) => element.type === "logo")} onOpenTemplates={() => openPanel("templates")} onReset={resetToTemplate} /> : panel === "layers" ? <LayersPanel background={editor.draft.background} onClearBackground={() => updateBackground({ assetId: undefined })} elements={editor.draft.elements} selectedId={selectedId} onSelect={setSelectedId} onOpenProperties={() => { setActivePanel("properties"); setPanelOpen(true); }} onMove={moveLayer} onReorder={(sourceId, targetId) => applyDraft(moveCoverElementRelative(draftRef.current, sourceId, targetId))} onToggle={(id) => { const item = draftRef.current.elements.find((candidate) => candidate.id === id); if (item) updateElement(id, { visible: !item.visible }); }} onLock={(id) => { const item = draftRef.current.elements.find((candidate) => candidate.id === id); if (item) updateElement(id, { locked: !item.locked }); }} /> : panel === "templates" ? <TemplatesPanel library={scopedLibrary} onApply={applyTemplate} onSave={() => setTemplateDialog(true)} /> : <PropertiesPanel element={selected} composition={editor.draft} policy={policy} onChange={changeSelected} onTextChange={(patch) => selected && updateElement(selected.id, patch, true)} onTextStart={beginInspectorTextEdit} onTextCommit={commitInspectorTextEdit} onDetach={() => { if (selected?.type === "text" && selected.content.kind === "binding") applyDraft(detachCoverText(draftRef.current, selected.id, getCoverBindingValue(policy, selected.content.binding))); }} onReplaceAsset={(file) => void replaceAsset(file)} onBackgroundChange={updateBackground} onReplaceBackground={(file) => void replaceBackground(file)} onRemove={remove} onDuplicate={duplicate} onLayer={moveLayer} onEdge={moveToEdge} onAlign={alignSelected} showGuides={showGuides} showGrid={showGrid} snapEnabled={snapEnabled} onShowGuides={() => setShowGuides((value) => !value)} onShowGrid={() => setShowGrid((value) => !value)} onSnap={() => setSnapEnabled((value) => !value)} />;
+  /** Makes this cover the one the document uses. */
+  const store = (): CoverDoc => {
+    editor.rest();
+    const doc = editor.get().history.present;
+    // An older cover nobody changed keeps its own form.
+    const same = !changed();
+    const fields = same && baseline.stored ? {} : same && slot === "ai" && composition ? { aiCoverComposition: composition } : coverFields(doc);
+    onWrite((covers) => writer.write(covers, { ...fields, ...chosenFields(doc) }), editor.valuesOf(doc));
+    writer.keep();
+    return doc;
+  };
+  const saves = React.useRef(0);
+  const save = () => {
+    setBaseline({ doc: store(), stored: true, saved: true });
+    saves.current += 1;
+    const turn = saves.current;
+    setStoring("now");
+    void savePendingChanges().then(() => {
+      if (turn === saves.current) setStoring("done");
+    }, (cause) => {
+      if (turn !== saves.current || !open.current) return;
+      setStoring("failed");
+      if (cause instanceof Error && /conflict|another window/.test(cause.message)) return editor.notify("This policy changed in another window. Reload it before continuing.", "error");
+      editor.notify("The cover could not be saved. Check your connection, then save again.", "error");
+      // Hands it back to the builder's own saving, which tries again and shows in the header how that goes.
+      latest.current.onWrite(() => ({}), {});
+    });
+  };
+  /** Waits for uploads first: their pictures belong to the cover. If one fails, the editor stays open and says so. */
+  const done = async () => {
+    setDialog(null);
+    if (finishing) return;
+    if (jobs.busy()) {
+      setFinishing(true);
+      const fine = await jobs.finished();
+      if (!open.current) return;
+      setFinishing(false);
+      if (!fine) return;
+    }
+    store();
+    onClose();
+  };
+  const leave = () => {
+    editor.rest();
+    if (changed() || jobs.busy()) setDialog("leave");
+    else onClose();
+  };
 
-  return <section data-cover-editor data-editor-guides={showGuides ? "on" : "off"} style={{ "--cover-editor-scale": String(pageWidth / 794) } as React.CSSProperties} className="cover-editor flex min-h-[calc(100vh-8rem)] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-[#edf1ed] text-slate-900" aria-label="Cover editor"><style>{`.cover-editor .moveable-control-box{z-index:300!important}.cover-editor .moveable-line{background:var(--pc-brand)!important}.cover-editor .moveable-control{width:9px!important;height:9px!important;margin:-4.5px 0 0 -4.5px!important;border:2px solid #fff!important;background:var(--pc-brand)!important;box-shadow:0 1px 3px rgba(15,23,42,.25)!important}.cover-editor .moveable-origin{display:none!important}`}</style>
-    <header data-cover-toolbar data-cover-chrome role="toolbar" aria-label="Cover editing toolbar" className="flex min-h-16 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-2.5"><div className="flex min-w-0 items-center gap-3"><button type="button" onClick={requestCancel} className="inline-flex min-h-10 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium hover:bg-slate-100"><LogOut size={15} aria-hidden="true" /> Exit</button><span aria-hidden="true" className="h-5 w-px bg-slate-200" /><div className="min-w-0"><p className="truncate text-[14px] font-semibold">Cover · Page 1</p><p className="truncate text-[13px] text-slate-500">A4 portrait · only page one is editable</p></div></div><div className="flex flex-wrap items-center justify-end gap-1.5"><div data-cover-mobile-tools className="flex items-center gap-1 min-[1400px]:hidden"><PanelButton active={panelOpen && activePanel === "tools"} onClick={() => togglePanel("tools")}>Tools</PanelButton><PanelButton active={panelOpen && activePanel === "properties"} onClick={() => togglePanel("properties")}>Properties</PanelButton><PanelButton active={panelOpen && activePanel === "layers"} onClick={() => togglePanel("layers")}>Layers</PanelButton></div><button type="button" onClick={undo} disabled={!editor.history.length} className="min-h-10 min-w-10 rounded-lg text-[13px] hover:bg-slate-100 disabled:opacity-35" aria-label="Undo">↶</button><button type="button" onClick={redo} disabled={!editor.future.length} className="min-h-10 min-w-10 rounded-lg text-[13px] hover:bg-slate-100 disabled:opacity-35" aria-label="Redo">↷</button><button type="button" onClick={() => setPreviewMode((value) => !value)} className="min-h-10 rounded-lg px-2.5 text-[13px] font-medium hover:bg-slate-100">{previewMode ? "Edit" : "Preview"}</button><span role="status" aria-live="polite" className="mx-1 inline-flex items-center gap-1.5 text-[13px] text-slate-500">{autosaveStatus === "saving" ? "Saving draft…" : autosaveStatus === "offline" ? "Autosave unavailable" : autosaveStatus === "saved" ? <><Check size={13} aria-hidden="true" className="text-[var(--pc-success)]" /> Saved</> : dirty ? "Unsaved changes" : "Saved"}</span><button data-cover-action="primary" type="button" onClick={save} className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-[var(--pc-primary)] px-3.5 text-[13px] font-semibold text-[var(--pc-primary-text)]"><Save size={14} aria-hidden="true" /> Save &amp; Done</button></div></header>
-    <div className="grid min-h-0 flex-1 grid-cols-1 min-[1400px]:grid-cols-[220px_minmax(0,1fr)_380px]"><aside data-cover-tools data-cover-chrome aria-label="Insert tools" className="hidden border-r border-slate-200 bg-white min-[1400px]:block"><ToolsPanel onAddText={addText} onAddLogo={addLogo} onAddImage={(file) => void addImage(file)} canAddLogo={Boolean(policy.company.companyLogo) && !editor.draft.elements.some((element) => element.type === "logo")} onOpenTemplates={() => openPanel("templates")} onReset={resetToTemplate} /></aside>
-      <main ref={centerRef} data-cover-canvas aria-label="Cover canvas" className="relative min-h-0 min-w-0 overflow-auto bg-[#edf1ed] px-6 py-8"><div className="flex min-h-full min-w-full items-start justify-center"><div ref={(node) => setCanvasNode((current) => current === node ? current : node)} className="relative shrink-0 overflow-hidden shadow-[0_18px_42px_rgba(36,48,40,.2)]" style={{ width: pageWidth, height: pageHeight, background: pageBackground }} data-cover-page-background={`${resolvedTheme.background.kind}:${resolvedTheme.background.kind === "solid" ? resolvedTheme.background.color : resolvedTheme.background.direction}`} onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedId(null); }}><PolicyCoverPreview policy={{ ...policy, coverComposition: editor.draft }} showElements={previewMode} assetScope={scope} />{border.enabled ? <div data-cover-print-frame="true" aria-hidden="true" className="pointer-events-none absolute" style={{ left: borderInset, top: borderInset, width: pageWidth - borderInset * 2, height: pageHeight - borderInset * 2, border: `${borderWidth}px solid ${border.color || resolvedTheme.colors.primary}`, zIndex: 20 }} /> : <div data-cover-print-frame="true" aria-hidden="true" /> }<div className="absolute inset-0" aria-label="Editable A4 page" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedId(null); }}>{showGrid ? <div className="pointer-events-none absolute inset-0 opacity-[.12]" style={{ backgroundImage: "linear-gradient(to right, rgba(71,85,105,.4) 1px, transparent 1px), linear-gradient(to bottom, rgba(71,85,105,.4) 1px, transparent 1px)", backgroundSize: `${10 * scale}px ${10 * scale}px` }} aria-hidden="true" /> : null}{showGuides ? <><div className="pointer-events-none absolute bottom-0 left-1/2 top-0 w-px bg-[var(--pc-brand)]/35" aria-hidden="true" /><div className="pointer-events-none absolute left-0 right-0 top-1/2 h-px bg-[var(--pc-brand)]/35" aria-hidden="true" /></> : null}{activeGuides.map((guide, index) => guide.axis === "x" ? <div key={`${guide.axis}-${index}`} className="pointer-events-none absolute bottom-0 top-0 w-px bg-fuchsia-500/75" style={{ left: guide.value * scale }} /> : <div key={`${guide.axis}-${index}`} className="pointer-events-none absolute left-0 right-0 h-px bg-fuchsia-500/75" style={{ top: guide.value * scale }} />)}{!previewMode ? editor.draft.elements.filter((element) => element.visible).sort((left, right) => left.zIndex - right.zIndex).map((element) => <CoverCanvasElement key={element.id} element={element} policy={policy} sourceTemplateId={editor.draft.sourceTemplateId} policyTitleColor={resolvedTheme.colors.primary} selected={selectedId === element.id} editing={editingId === element.id} scale={scale} elementId={element.id} registerNode={registerNode} onSelect={() => setSelectedId(element.id)} onEdit={() => element.type === "text" && element.content.kind === "literal" && beginTextEdit(element.id)} onChange={(patch, transient) => updateElement(element.id, patch, transient)} onCommit={commitTextEdit} onCancelEdit={cancelTextEdit} />) : null}{!previewMode && selected && !selected.locked && !editingId && selectedNode && canvasNode ? <Moveable target={selectedNode} container={canvasNode} draggable resizable rotatable keepRatio={Boolean(selected.aspectLocked)} snappable={snapEnabled} snapDirections={{ left: true, top: true, right: true, bottom: true, center: true, middle: true }} snapThreshold={8} horizontalGuidelines={showGuides ? [pageHeight / 2] : []} verticalGuidelines={showGuides ? [pageWidth / 2] : []} bounds={{ left: 0, top: 0, right: pageWidth, bottom: pageHeight }} onDragStart={beginGesture} onDrag={(event) => { const element = draftRef.current.elements.find((candidate) => candidate.id === selected.id); if (!element) return; const point = screenToCover({ x: event.left, y: event.top }, { left: 0, top: 0, scale }); const snapped = snapEnabled ? snapElementPosition(draftRef.current, element, point) : { x: Math.max(0, Math.min(COVER_WIDTH_MM - element.width, point.x)), y: Math.max(0, Math.min(COVER_HEIGHT_MM - element.height, point.y)), guides: [] }; setActiveGuides(snapped.guides); updateElement(selected.id, { x: snapped.x, y: snapped.y }, true); }} onDragEnd={endGesture} onResizeStart={beginGesture} onResize={(event) => { const next = resizeCoverElement(draftRef.current, selected.id, { width: event.width / scale, height: event.height / scale, x: event.drag.left / scale, y: event.drag.top / scale }); transientDraft(next); const resized = next.elements.find((candidate) => candidate.id === selected.id); if (resized) { event.target.style.width = `${resized.width * scale}px`; event.target.style.height = `${resized.height * scale}px`; event.target.style.left = `${resized.x * scale}px`; event.target.style.top = `${resized.y * scale}px`; } }} onResizeEnd={endGesture} onRotateStart={beginGesture} onRotate={(event) => updateElement(selected.id, { rotation: event.rotate }, true)} onRotateEnd={endGesture} /> : null}</div></div></div></main>
-      <aside data-cover-properties data-cover-chrome aria-label="Cover inspector" className="hidden min-h-0 min-w-0 flex-col border-l border-slate-200 bg-white min-[1400px]:flex"><InspectorTabs activePanel={activePanel} onChange={setActivePanel} /><motion.div key={activePanel === "tools" ? "properties" : activePanel} initial={{ opacity: 0.82 }} animate={{ opacity: 1 }} transition={{ duration: 0.15 }} role="tabpanel" id={`cover-panel-${activePanel === "tools" ? "properties" : activePanel}`} aria-labelledby={`cover-tab-${activePanel === "tools" ? "properties" : activePanel}`} tabIndex={0} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 pb-6">{renderPanel(activePanel === "tools" ? "properties" : activePanel)}</motion.div></aside>
-      <div id="cover-mobile-panel" data-cover-mobile-panel data-cover-chrome className={`min-[1400px]:hidden ${panelOpen ? "block" : "hidden"}`}><div className="max-h-[48vh] overflow-y-auto border-t border-slate-200 bg-white px-4 pb-5">{renderPanel(activePanel)}</div></div>
-    </div>
-    <footer data-cover-status data-cover-chrome aria-label="Cover status bar" className="flex min-h-12 flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white px-4 py-1.5 text-[13px] text-slate-500"><div className="flex flex-wrap items-center gap-2"><span>Page 1 of 1 · A4 portrait</span><button type="button" onClick={() => setShowGuides((value) => !value)} className="min-h-10 rounded-lg px-2.5 hover:bg-slate-100">Guides</button><button type="button" onClick={() => setShowGrid((value) => !value)} className="min-h-10 rounded-lg px-2.5 hover:bg-slate-100">Grid</button><button type="button" onClick={() => setSnapEnabled((value) => !value)} className="min-h-10 rounded-lg px-2.5 hover:bg-slate-100">Snap {snapEnabled ? "on" : "off"}</button></div><div className="flex items-center gap-2"><button type="button" onClick={() => setZoom((value) => value === "fit" ? 0.75 : ZOOM_LEVELS[Math.max(0, ZOOM_LEVELS.indexOf(value as typeof ZOOM_LEVELS[number]) - 1)]!)} className="min-h-10 min-w-10 rounded hover:bg-slate-100" aria-label="Zoom out"><Minus size={14} aria-hidden="true" className="mx-auto" /></button><span className="min-w-12 text-center tabular-nums">{zoom === "fit" ? "Fit" : `${Math.round(zoom * 100)}%`}</span><button type="button" onClick={() => setZoom((value) => value === "fit" ? 1 : ZOOM_LEVELS[Math.min(ZOOM_LEVELS.length - 1, ZOOM_LEVELS.indexOf(value as typeof ZOOM_LEVELS[number]) + 1)]!)} className="min-h-10 min-w-10 rounded hover:bg-slate-100" aria-label="Zoom in"><Plus size={14} aria-hidden="true" className="mx-auto" /></button><button type="button" onClick={() => setZoom("fit")} className="min-h-10 rounded px-2 hover:bg-slate-100">Fit</button></div></footer>
-    {templateDialog ? <Modal open={templateDialog} onClose={() => setTemplateDialog(false)} title="Save cover template" width={460}><div data-cover-dialog><label className="block text-[13px] font-medium">Template name<input name="cover-template-name" autoComplete="off" value={templateName} onChange={(event) => setTemplateName(event.target.value)} className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-3 text-[14px]" /></label>{templateError ? <p role="alert" className="mt-2 text-[13px] text-[var(--pc-error)]">{templateError}</p> : null}<div className="mt-5 flex flex-col gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setTemplateDialog(false)} className="min-h-10 w-full rounded-lg px-3 text-[13px] sm:w-auto">Cancel</button><button data-cover-action="primary" type="button" onClick={() => void saveTemplate()} disabled={!templateName.trim()} className="min-h-10 w-full rounded-lg bg-[var(--pc-primary)] px-3 text-[13px] font-semibold text-[var(--pc-primary-text)] disabled:opacity-40 sm:w-auto">Save template</button></div></div></Modal> : null}
-    {discardOpen ? <Modal open={discardOpen} onClose={() => setDiscardOpen(false)} title="Discard unsaved changes?" description="Your cover edits have been autosaved as a draft. Discarding restores the version you opened." width={460}><div data-cover-dialog><div className="mt-5 flex flex-col gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setDiscardOpen(false)} className="min-h-10 w-full rounded-lg px-3 text-[13px] sm:w-auto">Keep editing</button><button data-cover-action="danger" type="button" onClick={discard} className="min-h-10 w-full rounded-lg bg-[var(--pc-error)] px-3 text-[13px] font-semibold text-[var(--pc-error-text)] sm:w-auto">Discard</button></div></div></Modal> : null}
-  </section>;
+  const uploadImage = React.useCallback<EditorTools["uploadImage"]>((file, place) => jobs.add((async () => {
+    const key = currentScopeKey();
+    const name = file.name || "image";
+    editor.set((state) => ({ uploading: [...state.uploading, name] }));
+    try {
+      const { embedded, ...asset } = await uploadCoverImage(file, usePolicyCraftScope.getState().scope);
+      if (currentScopeKey() !== key) return false;
+      if (embedded) editor.notify("The image library is unavailable, so a smaller copy is kept inside this policy.");
+      setRecent((assets) => [asset, ...assets]);
+      await editor.whenIdle();
+      place(asset);
+      return true;
+    } catch (cause) {
+      editor.notify(cause instanceof Error ? cause.message : "The image could not be uploaded.", "error");
+      return false;
+    } finally {
+      editor.set((state) => ({ uploading: state.uploading.filter((_, index) => index !== state.uploading.indexOf(name)) }));
+    }
+  })()), [editor, jobs]);
+
+  const placeImages = React.useCallback<EditorTools["placeImages"]>((files, at) => {
+    void jobs.add((async () => {
+      let fine = true;
+      for (const [index, file] of files.entries()) {
+        fine = await uploadImage(file, (asset) => commands.addImage(asset, at && { x: at.x + index * 5, y: at.y + index * 5 })) && fine;
+      }
+      return fine;
+    })());
+  }, [commands, jobs, uploadImage]);
+
+  const openShortcuts = React.useCallback(() => setDialog("shortcuts"), []);
+  const keyboard = React.useRef({ editor, commands, view, save, openShortcuts, placeImages });
+  React.useLayoutEffect(() => { keyboard.current = { editor, commands, view, save, openShortcuts, placeImages }; });
+  React.useEffect(() => attachKeyboard(() => keyboard.current), []);
+  React.useEffect(() => view.focus(), [view]);
+
+  const tools: EditorTools = { editor, commands, view, lettering, assetScope: scope, placeImages, uploadImage, save, openShortcuts };
+  return (
+    <EditorProvider value={tools}>
+      <PagePixels />
+      <Tooltip.Provider delayDuration={450} skipDelayDuration={250}>
+        <Workspace recent={recent} baseline={baseline} storing={storing} finishing={finishing} backTo={backTo} onBack={leave} onDone={() => void done()} />
+        {dialog === "shortcuts" ? <ShortcutsDialog onClose={() => setDialog(null)} /> : null}
+        {dialog === "leave" ? <LeaveDialog saved={baseline.saved} onStay={() => setDialog(null)} onKeep={() => void done()} onDiscard={() => {
+          onWrite((covers) => writer.write(covers, {}), editor.valuesOf(baseline.doc));
+          onClose();
+        }} /> : null}
+      </Tooltip.Provider>
+    </EditorProvider>
+  );
 }
 
-function ToolsPanel({ onAddText, onAddLogo, onAddImage, canAddLogo, onOpenTemplates, onReset }: { onAddText: () => void; onAddLogo: () => void; onAddImage: (file: File) => void; canAddLogo: boolean; onOpenTemplates: () => void; onReset: () => void }) { return <div><div className="border-b border-slate-200 px-4 py-3 text-[13px] font-semibold uppercase tracking-[.12em] text-slate-500">Build your cover</div><div className="space-y-1 p-3"><button type="button" onClick={onAddText} className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-sm hover:bg-slate-100"><Type size={16} /> Text</button><label className="flex min-h-11 w-full cursor-pointer items-center gap-2 rounded-xl px-3 text-sm hover:bg-slate-100 focus-within:ring-2 focus-within:ring-[var(--pc-brand)] focus-within:ring-offset-2"><Upload size={16} aria-hidden="true" /> Image<input name="cover-upload-image" type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) onAddImage(file); event.currentTarget.value = ""; }} /></label><button type="button" onClick={onAddLogo} disabled={!canAddLogo} className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-sm hover:bg-slate-100 disabled:opacity-40"><ImagePlus size={16} /> Company logo</button><button type="button" onClick={onOpenTemplates} className="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-sm hover:bg-slate-100"><Layers size={16} /> Templates</button></div><div className="mt-3 border-t border-slate-200 px-4 py-3"><button type="button" onClick={onReset} className="inline-flex min-h-10 items-center gap-2 text-[13px] text-slate-600 hover:text-slate-900"><RotateCcw size={14} /> Reset to template</button></div></div>; }
-function InspectorTabs({ activePanel, onChange }: { activePanel: Panel; onChange: (panel: Panel) => void }) {
-  const tabs = ["properties", "layers", "templates"] as const;
-  const selected = activePanel === "tools" ? "properties" : activePanel;
-  const moveTab = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+function Workspace({ recent, baseline, storing, finishing, backTo, onBack, onDone }: { recent: PlacedAsset[]; baseline: Baseline; storing: Storing; finishing: boolean; backTo: "design" | "review"; onBack: () => void; onDone: () => void }) {
+  const { editor } = useTools();
+  const header = React.useContext(SaveStatusContext);
+  const { dropping, handlers } = useImageDrop();
+  const compact = useCompact();
+  const preview = useEditor((state) => state.preview);
+  const chosen = useEditor((state) => state.panel);
+  const present = useEditor((state) => state.history.present);
+  const changed = React.useMemo(() => !sameDoc(present, baseline.doc), [present, baseline.doc]);
+  const selected = useEditor((state) => state.selection.length > 0);
+  // Wide windows have room for the inspector, so "Edit" is only a tab on small ones.
+  const panel = preview || (!compact && chosen === "edit") ? null : chosen;
+  const tabs = compact ? PANELS : PANELS.filter(({ id }) => id !== "edit");
+  const label = PANELS.find(({ id }) => id === panel)?.label;
+
+  return (
+    <section data-cover-editor aria-label="Cover editor" className={styles.editor} data-compact={compact || undefined} {...handlers}>
+      <TopBar status={coverSaveStatus({ changed, saved: baseline.saved, storing, header })} finishing={finishing} backTo={backTo} onBack={onBack} onDone={onDone} />
+      <div className={styles.body}>
+        {preview ? null : (
+          <nav aria-label="Cover tools" className={styles.rail}>
+            {tabs.map(({ id, label: name, icon: Icon }) => (
+              <button key={id} type="button" aria-expanded={panel === id} aria-controls="cover-panel" className={clsx(styles.railTab, id === "edit" && selected && styles.railTabReady)}
+                onClick={() => editor.set({ panel: panel === id ? null : id })}>
+                <Icon size={18} strokeWidth={1.8} aria-hidden="true" /><span>{name}</span>
+              </button>
+            ))}
+          </nav>
+        )}
+        {panel ? (
+          <aside id="cover-panel" data-cover-panel={panel} aria-label={label} className={styles.panel}>
+            {panel === "edit" ? null : <header className={styles.panelHead}><h2>{label}</h2></header>}
+            <button type="button" aria-label={`Close ${label}`} className={clsx(styles.iconButton, styles.panelClose)} onClick={() => editor.set({ panel: null })}><X size={16} aria-hidden="true" /></button>
+            <div className={styles.panelScroll} data-studio-scroll>
+              {panel === "designs" ? <DesignsPanel /> : null}
+              {panel === "add" ? <AddPanel /> : null}
+              {panel === "uploads" ? <UploadsPanel recent={recent} /> : null}
+              {panel === "layers" ? <LayersPanel /> : null}
+              {panel === "edit" ? <Inspector /> : null}
+            </div>
+          </aside>
+        ) : null}
+        <div className={styles.centre}>
+          <Canvas />
+          {dropping ? <div className={styles.dropHint} aria-hidden="true">Drop images to place them on the page</div> : null}
+          <Notice />
+          {preview ? <button type="button" className={styles.previewExit} onClick={() => editor.set({ preview: false })}>Back to editing</button> : null}
+        </div>
+        {compact || preview ? null : <aside data-cover-inspector aria-label="Settings" className={styles.inspector}><div className={styles.panelScroll} data-studio-scroll><Inspector /></div></aside>}
+      </div>
+    </section>
+  );
+}
+
+/** The builder treats dropped files as Word documents; anywhere in the editor they are pictures. */
+function useImageDrop() {
+  const { view, placeImages } = useTools();
+  const [dropping, setDropping] = React.useState(false);
+  const depth = React.useRef(0);
+  /** Whether the drag carries files; the builder does not see it then. */
+  const takes = (event: React.DragEvent) => {
+    if (!event.dataTransfer.types.includes("Files")) return false;
     event.preventDefault();
-    const current = tabs.indexOf(selected as typeof tabs[number]);
-    const index = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (current + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
-    const next = tabs[index]!;
-    onChange(next);
-    window.requestAnimationFrame(() => document.getElementById(`cover-tab-${next}`)?.focus());
+    event.stopPropagation();
+    return true;
   };
-  return <div className="grid grid-cols-3 border-b border-slate-200" role="tablist" aria-label="Cover controls" onKeyDown={moveTab}>
-    <PanelTab id="cover-tab-properties" controls="cover-panel-properties" active={selected === "properties"} onClick={() => onChange("properties")}>Properties</PanelTab>
-    <PanelTab id="cover-tab-layers" controls="cover-panel-layers" active={selected === "layers"} onClick={() => onChange("layers")}>Layers</PanelTab>
-    <PanelTab id="cover-tab-templates" controls="cover-panel-templates" active={selected === "templates"} onClick={() => onChange("templates")}>Templates</PanelTab>
-  </div>;
+  const handlers = {
+    onDragEnter: (event: React.DragEvent) => {
+      if (!takes(event)) return;
+      depth.current += 1;
+      setDropping(true);
+    },
+    onDragOver: (event: React.DragEvent) => {
+      if (takes(event)) event.dataTransfer.dropEffect = "copy";
+    },
+    onDragLeave: (event: React.DragEvent) => {
+      if (!takes(event)) return;
+      depth.current -= 1;
+      if (depth.current <= 0) setDropping(false);
+    },
+    // In the capture phase, because the drop zone in Uploads keeps its own drops to itself.
+    onDropCapture: () => {
+      depth.current = 0;
+      setDropping(false);
+    },
+    onDrop: (event: React.DragEvent) => {
+      if (!takes(event)) return;
+      const onCanvas = event.target instanceof Element && event.target.closest("[data-cover-canvas]");
+      placeImages([...event.dataTransfer.files], onCanvas ? view.pagePoint({ x: event.clientX, y: event.clientY }) : undefined);
+    },
+  };
+  return { dropping, handlers };
 }
-function PanelTab({ id, controls, active, onClick, children }: { id: string; controls: string; active: boolean; onClick: () => void; children: React.ReactNode }) { return <button id={id} type="button" role="tab" aria-controls={controls} aria-selected={active} tabIndex={active ? 0 : -1} onClick={onClick} className={`relative min-h-12 text-[13px] font-semibold ${active ? "text-[var(--color-forest)]" : "text-slate-500 hover:text-slate-900"}`}>{children}{active ? <motion.span layoutId="cover-editor-tab-marker" aria-hidden="true" className="absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-[var(--pc-primary)]" transition={{ duration: 0.2, ease: "easeOut" }} /> : null}</button>; }
-function PanelButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) { return <button type="button" aria-pressed={active} aria-controls="cover-mobile-panel" onClick={onClick} className={`min-h-10 rounded-lg px-2 text-[13px] font-medium ${active ? "bg-slate-100 text-slate-900" : "text-slate-500 hover:bg-slate-100"}`}>{children}</button>; }
-function CoverCanvasElement({ elementId, element, policy, sourceTemplateId, policyTitleColor, selected, editing, scale, registerNode, onSelect, onEdit, onChange, onCommit, onCancelEdit }: { elementId: string; element: CoverElement; policy: Policy; sourceTemplateId: string; policyTitleColor: string; selected: boolean; editing: boolean; scale: number; registerNode: (id: string, node: HTMLElement | null) => void; onSelect: () => void; onEdit: () => void; onChange: (patch: Partial<CoverElement>, transient?: boolean) => void; onCommit: () => void; onCancelEdit: () => void }) { const setNodeRef = React.useCallback((node: HTMLElement | null) => registerNode(elementId, node), [elementId, registerNode]); const text = element.type === "text" ? element : null; const liveText = text ? text.content.kind === "binding" ? getCoverBindingValue(policy, text.content.binding) : text.content.text : ""; const isPolicyTitle = text?.content.kind === "binding" && text.content.binding === "policyTitle"; const layoutElement = isPolicyTitle ? { ...text, color: policyTitleColor } : text; const layout = layoutElement ? resolveCoverTextLayout(liveText, layoutElement, sourceTemplateId) : null; const presentation = layout?.presentation ?? null; const style: React.CSSProperties = { position: "absolute", left: `${element.x * scale}px`, top: `${element.y * scale}px`, width: `${element.width * scale}px`, height: `${element.height * scale}px`, transform: `rotate(${element.rotation}deg)`, transformOrigin: "center", zIndex: 100 + element.zIndex, outline: selected ? "2px solid var(--pc-brand)" : undefined, background: selected ? "rgba(65,134,243,.05)" : "transparent", cursor: element.locked ? "default" : "move", pointerEvents: "auto" }; const textStyle: React.CSSProperties = { color: presentation?.color, fontFamily: presentation?.fontFamily, fontSize: presentation ? `${coverPointSizeToPixels(presentation.fontSize, scale)}px` : undefined, fontWeight: presentation?.bold ? 700 : 400, fontStyle: text?.italic ? "italic" : "normal", textDecoration: text?.underline ? "underline" : "none", textAlign: text?.align, lineHeight: text?.lineHeight, letterSpacing: presentation ? `${coverPointSizeToPixels(presentation.letterSpacing, scale)}px` : undefined, textShadow: presentation?.textShadow, whiteSpace: "pre-line", overflowWrap: "anywhere" }; if (editing && text?.content.kind === "literal") return <textarea ref={setNodeRef} aria-label="Edit cover text" name={`cover-canvas-text-${element.id}`} autoComplete="off" autoFocus value={text.content.text} onChange={(event) => onChange({ content: { kind: "literal", text: event.target.value.slice(0, 5000) } }, true)} onBlur={onCommit} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); onCancelEdit(); } if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); onCommit(); } }} style={{ ...style, ...textStyle, color: text.color, padding: 2, border: 0, resize: "none", outline: "2px solid var(--pc-brand)", background: "rgba(255,255,255,.88)" }} onMouseDown={(event) => event.stopPropagation()} />; return <div ref={setNodeRef} role="button" tabIndex={0} aria-label={`${selected ? "Selected" : "Select"} ${text ? "text" : element.type === "logo" ? "company logo" : "image"}`} aria-pressed={selected} data-cover-element={element.id} style={style} onMouseDown={(event) => { event.stopPropagation(); onSelect(); }} onDoubleClick={(event) => { event.stopPropagation(); onEdit(); }} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(); } }}>{text ? <span className="block h-full w-full" style={textStyle}>{layout?.lines.join("\n")}</span> : null}</div>; }
 
-function PropertiesPanel({ element, composition, policy, onChange, onTextChange, onTextStart, onTextCommit, onDetach, onReplaceAsset, onReplaceBackground, onBackgroundChange, onRemove, onDuplicate, onLayer, onEdge, onAlign, showGuides, showGrid, snapEnabled, onShowGuides, onShowGrid, onSnap }: { element?: CoverElement; composition: CoverComposition; policy: Policy; onChange: (patch: Partial<CoverElement>) => void; onTextChange: (patch: Partial<CoverElement>) => void; onTextStart: () => void; onTextCommit: () => void; onDetach: () => void; onReplaceAsset: (file: File) => void; onReplaceBackground: (file: File) => void; onBackgroundChange: (patch: Partial<CoverComposition["background"]>) => void; onRemove: () => void; onDuplicate: () => void; onLayer: (id: string, direction: -1 | 1) => void; onEdge: (edge: "back" | "front") => void; onAlign: (horizontal?: "left" | "center" | "right", vertical?: "top" | "middle" | "bottom") => void; showGuides: boolean; showGrid: boolean; snapEnabled: boolean; onShowGuides: () => void; onShowGrid: () => void; onSnap: () => void }) { const text = element?.type === "text" ? element : null; const media = element && (element.type === "image" || element.type === "logo") ? element : null; return <div className="space-y-5 text-[13px]"><BackgroundProperties background={composition.background} onChange={onBackgroundChange} onReplace={onReplaceBackground} />{element ? <><div className="border-t border-slate-200 pt-4"><div className="flex items-start justify-between gap-3"><div><p className="font-semibold text-slate-900">{text ? "Text" : element.type === "logo" ? "Company logo" : "Image"}</p>{text?.content.kind === "binding" ? <p className="mt-1 text-[13px] text-[var(--pc-success)]">Bound to {text.content.binding}: {getCoverBindingValue(policy, text.content.binding) || "(empty)"}</p> : <p className="mt-1 text-[13px] text-slate-500">Editable cover layer</p>}</div><button type="button" onClick={() => onChange({ locked: !element.locked })} className="min-h-10 min-w-10 rounded-lg hover:bg-slate-100" aria-label={element.locked ? "Unlock element" : "Lock element"}>{element.locked ? <Lock size={14} className="mx-auto" /> : <Unlock size={14} className="mx-auto" />}</button></div></div>{text?.content.kind === "binding" ? <div className="rounded-lg bg-[var(--pc-success-surface)] p-3"><p className="text-[13px] text-[var(--pc-success)]">This text updates from policy data.</p><button type="button" onClick={onDetach} className="mt-2 font-semibold text-[var(--pc-success)] underline underline-offset-2">Make editable copy</button></div> : null}{text?.content.kind === "literal" ? <label className="block font-medium">Text<textarea name="cover-layer-text" autoComplete="off" value={text.content.text} onFocus={onTextStart} onChange={(event) => onTextChange({ content: { kind: "literal", text: event.target.value.slice(0, 5000) } })} onBlur={onTextCommit} className="mt-1 min-h-20 w-full resize-y rounded-lg border border-slate-300 p-2 text-sm" /></label> : null}{text ? <InspectorSection title="Typography"><div className="grid grid-cols-[1fr_76px] gap-2"><div><span className="block">Font</span><SelectMenu size="compact" name="cover-text-font" aria-label="Font" value={text.fontFamily} onValueChange={(value) => onChange({ fontFamily: value })} options={COVER_FONTS} className="mt-1" /></div><NumberField label="Size" unit="pt" value={text.fontSize} min={4} max={96} step={1} onChange={(value) => onChange({ fontSize: value })} /></div><div className="mt-2 flex flex-wrap gap-1"><ToggleButton pressed={text.bold} onClick={() => onChange({ bold: !text.bold })}>B</ToggleButton><ToggleButton pressed={text.italic} onClick={() => onChange({ italic: !text.italic })}>I</ToggleButton><ToggleButton pressed={text.underline} onClick={() => onChange({ underline: !text.underline })}>U</ToggleButton><ColorField label="Text color" value={text.color} onChange={(value) => onChange({ color: value })} /><IconButton label="Align left" pressed={text.align === "left"} onClick={() => onChange({ align: "left" })}><AlignLeft size={14} /></IconButton><IconButton label="Align center" pressed={text.align === "center"} onClick={() => onChange({ align: "center" })}><AlignCenter size={14} /></IconButton><IconButton label="Align right" pressed={text.align === "right"} onClick={() => onChange({ align: "right" })}><AlignRight size={14} /></IconButton></div><div className="mt-2 grid grid-cols-2 gap-2"><NumberField label="Line height" value={text.lineHeight} min={0.8} max={3} step={0.05} onChange={(value) => onChange({ lineHeight: value })} /><NumberField label="Letter spacing" unit="pt" value={text.letterSpacing} min={-2} max={20} step={0.1} onChange={(value) => onChange({ letterSpacing: value })} /></div></InspectorSection> : null}{media ? <InspectorSection title="Appearance"><div className="flex flex-wrap gap-2"><label className="inline-flex min-h-10 cursor-pointer items-center rounded-lg border border-slate-300 px-3 text-[13px] font-medium focus-within:ring-2 focus-within:ring-[var(--pc-brand)] focus-within:ring-offset-2"><Upload size={13} aria-hidden="true" className="mr-1.5" /> Replace<input name="cover-layer-image" type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) onReplaceAsset(file); event.currentTarget.value = ""; }} /></label><div className="flex-1"><span className="block">Fit</span><SelectMenu size="compact" name="cover-layer-fit" aria-label="Image fit" value={media.fit} onValueChange={(value) => onChange({ fit: value as "contain" | "cover" })} options={[{ value: "contain", label: "Contain" }, { value: "cover", label: "Cover" }]} className="mt-1" /></div></div><div className="mt-2 grid grid-cols-2 gap-2"><NumberField label="Opacity" value={element.opacity} step={0.05} min={0} max={1} onChange={(value) => onChange({ opacity: value })} /><NumberField label="Focal X" unit="%" value={media.focalPoint.x} min={0} max={100} onChange={(value) => onChange({ focalPoint: { ...media.focalPoint, x: value } })} /><NumberField label="Focal Y" unit="%" value={media.focalPoint.y} min={0} max={100} onChange={(value) => onChange({ focalPoint: { ...media.focalPoint, y: value } })} /></div><label className="mt-2 block">Alt text<input name="cover-layer-alt-text" autoComplete="off" value={media.altText} onChange={(event) => onChange({ altText: event.target.value.slice(0, 180) })} className="mt-1 h-10 w-full rounded-lg border border-slate-300 px-2" /></label></InspectorSection> : null}<InspectorSection title="Size & position"><div className="grid grid-cols-2 gap-2"><NumberField label="X" unit="mm" value={element.x} min={0} max={COVER_WIDTH_MM} onChange={(value) => onChange({ x: value })} /><NumberField label="Y" unit="mm" value={element.y} min={0} max={COVER_HEIGHT_MM} onChange={(value) => onChange({ y: value })} /><NumberField label="Width" unit="mm" value={element.width} min={1} max={COVER_WIDTH_MM} onChange={(value) => onChange({ width: value })} /><NumberField label="Height" unit="mm" value={element.height} min={1} max={COVER_HEIGHT_MM} onChange={(value) => onChange({ height: value })} /><NumberField label="Rotation" unit="°" value={element.rotation} min={-180} max={180} step={1} onChange={(value) => onChange({ rotation: value })} /><NumberField label="Opacity" value={element.opacity} step={0.05} min={0} max={1} onChange={(value) => onChange({ opacity: value })} /></div>{media ? <label className="mt-3 flex items-center gap-2"><input name="cover-lock-aspect-ratio" type="checkbox" checked={element.aspectLocked ?? true} onChange={(event) => onChange({ aspectLocked: event.target.checked })} /> Lock aspect ratio</label> : null}</InspectorSection><InspectorSection title="Align to page"><div className="grid grid-cols-3 gap-1"><button type="button" onClick={() => onAlign("left")} className="min-h-10 rounded border border-slate-300">Left</button><button type="button" onClick={() => onAlign("center")} className="min-h-10 rounded border border-slate-300">Center</button><button type="button" onClick={() => onAlign("right")} className="min-h-10 rounded border border-slate-300">Right</button><button type="button" onClick={() => onAlign(undefined, "top")} className="min-h-10 rounded border border-slate-300">Top</button><button type="button" onClick={() => onAlign(undefined, "middle")} className="min-h-10 rounded border border-slate-300">Middle</button><button type="button" onClick={() => onAlign(undefined, "bottom")} className="min-h-10 rounded border border-slate-300">Bottom</button></div></InspectorSection><InspectorSection title="Arrange"><div className="flex flex-wrap gap-1.5"><button type="button" onClick={() => onLayer(element.id, -1)} className="min-h-10 rounded border border-slate-300 px-2">Down</button><button type="button" onClick={() => onLayer(element.id, 1)} className="min-h-10 rounded border border-slate-300 px-2">Up</button><button type="button" onClick={() => onEdge("back")} className="min-h-10 rounded border border-slate-300 px-2">To back</button><button type="button" onClick={() => onEdge("front")} className="min-h-10 rounded border border-slate-300 px-2">To front</button><button type="button" onClick={onDuplicate} className="min-h-10 min-w-10 rounded border border-slate-300" aria-label="Duplicate"><Copy size={13} className="mx-auto" /></button></div></InspectorSection><InspectorSection title="Editor aids"><div className="flex flex-wrap gap-2"><button type="button" onClick={onShowGuides} className="min-h-10 rounded-lg border border-slate-300 px-2.5">Guides {showGuides ? "on" : "off"}</button><button type="button" onClick={onShowGrid} className="min-h-10 rounded-lg border border-slate-300 px-2.5">Grid {showGrid ? "on" : "off"}</button><button type="button" onClick={onSnap} className="min-h-10 rounded-lg border border-slate-300 px-2.5">Snap {snapEnabled ? "on" : "off"}</button></div></InspectorSection><div className="flex items-center justify-between border-t border-slate-200 pt-3"><button data-cover-action="danger-text" type="button" onClick={onRemove} className="inline-flex min-h-10 items-center gap-1 text-[var(--pc-error)]"><Trash2 size={13} /> Delete</button><button type="button" onClick={() => onChange({ visible: !element.visible })} className="inline-flex min-h-10 items-center gap-1 text-slate-600">{element.visible ? <EyeOff size={13} /> : <Eye size={13} />}{element.visible ? "Hide" : "Show"}</button><button type="button" onClick={() => onChange({ rotation: 0, opacity: 1 })} className="inline-flex min-h-10 items-center gap-1 text-slate-600"><RotateCcw size={13} /> Reset</button></div></> : <div className="border-t border-slate-200 pt-4"><p className="font-medium text-slate-700">Select an element to edit it</p><p className="mt-1 text-slate-500">Click text, artwork, or a logo on the page, then use exact size and position fields.</p><EditorAids showGuides={showGuides} showGrid={showGrid} snapEnabled={snapEnabled} onShowGuides={onShowGuides} onShowGrid={onShowGrid} onSnap={onSnap} /></div>}</div>; }
-function BackgroundProperties({ background, onChange, onReplace }: { background: CoverComposition["background"]; onChange: (patch: Partial<CoverComposition["background"]>) => void; onReplace: (file: File) => void }) { return <InspectorSection title="Background"><div className="flex items-center gap-2"><ColorField label="Background color" value={background.color} onChange={(value) => onChange({ color: value })} /><label className="inline-flex min-h-10 cursor-pointer items-center rounded-lg border border-slate-300 px-2.5 text-[13px] font-medium focus-within:ring-2 focus-within:ring-[var(--pc-brand)] focus-within:ring-offset-2"><Upload size={13} aria-hidden="true" className="mr-1.5" /> Image<input name="cover-background-image" type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) onReplace(file); event.currentTarget.value = ""; }} /></label></div>{background.assetId ? <div className="mt-2 flex items-center justify-between rounded-lg bg-slate-50 px-2.5 py-2 text-[13px] text-slate-600"><span>Background image active</span><button type="button" onClick={() => onChange({ assetId: undefined })} data-cover-action="danger-text" className="font-semibold text-[var(--pc-error)]">Clear</button></div> : null}<div className="mt-2 grid grid-cols-2 gap-2"><div><span className="block">Fit</span><SelectMenu size="compact" name="cover-background-fit" aria-label="Background fit" value={background.fit} onValueChange={(value) => onChange({ fit: value as "contain" | "cover" })} options={[{ value: "cover", label: "Cover" }, { value: "contain", label: "Contain" }]} className="mt-1" /></div><NumberField label="Focal X" unit="%" value={background.focalPoint.x} min={0} max={100} onChange={(value) => onChange({ focalPoint: { ...background.focalPoint, x: value } })} /></div><div className="mt-2"><NumberField label="Focal Y" unit="%" value={background.focalPoint.y} min={0} max={100} onChange={(value) => onChange({ focalPoint: { ...background.focalPoint, y: value } })} /></div></InspectorSection>; }
-function EditorAids({ showGuides, showGrid, snapEnabled, onShowGuides, onShowGrid, onSnap }: { showGuides: boolean; showGrid: boolean; snapEnabled: boolean; onShowGuides: () => void; onShowGrid: () => void; onSnap: () => void }) { return <div className="mt-4 flex flex-wrap gap-2"><button type="button" onClick={onShowGuides} className="min-h-10 rounded-lg border border-slate-300 px-2.5">Guides {showGuides ? "on" : "off"}</button><button type="button" onClick={onShowGrid} className="min-h-10 rounded-lg border border-slate-300 px-2.5">Grid {showGrid ? "on" : "off"}</button><button type="button" onClick={onSnap} className="min-h-10 rounded-lg border border-slate-300 px-2.5">Snap {snapEnabled ? "on" : "off"}</button></div>; }
-function InspectorSection({ title, children }: { title: string; children: React.ReactNode }) { return <section className="border-t border-slate-200 pt-4"><h3 className="mb-3 text-[13px] font-semibold uppercase tracking-[.12em] text-slate-500">{title}</h3>{children}</section>; }
-function NumberField({ label, value, onChange, min, max, step = 0.1, unit }: { label: string; value: number; onChange: (value: number) => void; min?: number; max?: number; step?: number; unit?: string }) {
-  const inputRef = React.useRef<HTMLInputElement>(null);
-  const format = (next: number) => Number.isFinite(next) ? String(Number(next.toFixed(2))) : "0";
-  const [draftValue, setDraftValue] = React.useState(() => format(value));
+function Notice() {
+  const { editor } = useTools();
+  // An Undo button takes back the last step, so it goes when there is a newer one.
+  const notice = useEditor((state) => state.notice?.step && state.notice.step !== state.history.present ? null : state.notice);
   React.useEffect(() => {
-    if (document.activeElement !== inputRef.current) setDraftValue(format(value));
-  }, [value]);
-  const commit = () => {
-    const parsed = Number(draftValue);
-    if (draftValue !== "" && Number.isFinite(parsed)) onChange(parsed);
-    else setDraftValue(format(value));
-  };
-  return <label className="block min-w-0"><span className="flex min-w-0 items-center justify-between gap-2 whitespace-nowrap text-[13px] text-slate-600"><span className="truncate">{label}</span>{unit ? <span className="shrink-0 text-[12px] text-slate-400">{unit}</span> : null}</span><input ref={inputRef} aria-label={unit ? label + " (" + unit + ")" : label} name={label.toLowerCase().replace(/[^a-z0-9]+/g, "-")} autoComplete="off" type="number" min={min} max={max} step={step} value={draftValue} onChange={(event) => { const next = event.target.value; setDraftValue(next); if (next !== "" && next !== "-" && next !== ".") { const parsed = Number(next); if (Number.isFinite(parsed)) onChange(parsed); } }} onBlur={commit} className="mt-1 h-10 w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 text-[13px] tabular-nums transition focus-visible:border-[var(--pc-brand)]" /></label>;
+    if (!notice) return undefined;
+    const timer = window.setTimeout(() => editor.dismissNotice(notice.id), notice.tone === "error" || notice.step ? 9000 : 5000);
+    return () => window.clearTimeout(timer);
+  }, [editor, notice]);
+  return (
+    <div aria-live="polite" className={styles.noticeArea}>
+      {notice ? (
+        <p key={notice.id} role={notice.tone === "error" ? "alert" : undefined} data-tone={notice.tone} className={styles.noticeStrip}>
+          <span>{notice.text}</span>
+          {notice.step ? <button type="button" className={styles.noticeAction} onClick={() => {
+            editor.rest();
+            if (editor.get().history.present === notice.step) editor.undo();
+            editor.dismissNotice(notice.id);
+          }}>Undo</button> : null}
+          <button type="button" aria-label="Dismiss" className={styles.iconButton} onClick={() => editor.dismissNotice(notice.id)}><X size={14} aria-hidden="true" /></button>
+        </p>
+      ) : null}
+    </div>
+  );
 }
-function ColorField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) { return <label className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-300 px-2"><span className="sr-only">{label}</span><input aria-label={label} name={label.toLowerCase().replace(/[^a-z0-9]+/g, "-")} autoComplete="off" type="color" value={value} onChange={(event) => onChange(event.target.value.toUpperCase())} className="h-6 w-6 rounded border-0 p-0" /><span className="font-mono text-[13px] text-slate-600">{value}</span></label>; }
-function ToggleButton({ pressed, onClick, children }: { pressed: boolean; onClick: () => void; children: React.ReactNode }) { return <button type="button" aria-pressed={pressed} onClick={onClick} className={`min-h-10 min-w-10 rounded-lg px-2 text-[13px] font-semibold hover:bg-slate-100 ${pressed ? "bg-slate-100" : ""}`}>{children}</button>; }
-function IconButton({ label, pressed, onClick, children }: { label: string; pressed: boolean; onClick: () => void; children: React.ReactNode }) { return <button type="button" aria-label={label} aria-pressed={pressed} onClick={onClick} className={`grid min-h-10 min-w-10 place-items-center rounded-lg hover:bg-slate-100 ${pressed ? "bg-slate-100" : ""}`}>{children}</button>; }
-function LayersPanel({ background, onClearBackground, elements, selectedId, onSelect, onOpenProperties, onMove, onReorder, onToggle, onLock }: { background: CoverComposition["background"]; onClearBackground: () => void; elements: CoverElement[]; selectedId: string | null; onSelect: (id: string) => void; onOpenProperties: () => void; onMove: (id: string, direction: -1 | 1) => void; onReorder: (sourceId: string, targetId: string) => void; onToggle: (id: string) => void; onLock: (id: string) => void }) { const draggedId = React.useRef<string | null>(null); return <div className="p-3"><div className="space-y-1"><div data-cover-layer="background" className="flex min-h-10 items-center gap-2 rounded-lg bg-[var(--pc-inset)] px-2"><span className="min-w-0 flex-1 truncate text-[13px] font-medium">{background.assetId && isLegacyThemeGradientAsset(background.assetId) ? "Theme gradient" : "Background"}</span>{background.assetId ? <button data-cover-action="danger-text" type="button" onClick={onClearBackground} className="min-h-10 shrink-0 px-2 text-[13px] font-semibold text-[var(--pc-error)]" aria-label="Clear background image">Clear</button> : <span className="text-[13px] text-[var(--pc-muted)]">Color</span>}</div>{[...elements].sort((left, right) => right.zIndex - left.zIndex).map((element) => { const label = element.type === "text" ? element.content.kind === "binding" ? element.content.binding : element.content.text || "Text" : element.type === "logo" ? "Company logo" : element.altText || "Image"; const isSelected = selectedId === element.id; return <div data-cover-selected={isSelected ? "true" : "false"} key={element.id} draggable onDragStart={() => { draggedId.current = element.id; }} onDragOver={(event) => event.preventDefault()} onDrop={() => { if (draggedId.current) onReorder(draggedId.current, element.id); draggedId.current = null; }} className={`flex items-center gap-1 rounded-lg px-1 ${isSelected ? "bg-[var(--pc-selection)]" : "hover:bg-[var(--pc-inset)]"}`}><GripVertical size={14} aria-hidden="true" className="shrink-0 cursor-grab text-[var(--pc-muted)]" /><button type="button" onClick={() => onSelect(element.id)} className="min-h-10 min-w-0 flex-1 truncate px-1.5 text-left text-[13px]">{label}</button><button type="button" onClick={() => onToggle(element.id)} className="min-h-10 min-w-10 rounded-lg hover:bg-[var(--pc-panel)]" aria-label={element.visible ? `Hide ${label}` : `Show ${label}`}>{element.visible ? <Eye size={15} aria-hidden="true" className="mx-auto" /> : <EyeOff size={15} aria-hidden="true" className="mx-auto" />}</button><button type="button" onClick={() => onLock(element.id)} className="min-h-10 min-w-10 rounded-lg hover:bg-[var(--pc-panel)]" aria-label={element.locked ? `Unlock ${label}` : `Lock ${label}`}>{element.locked ? <Lock size={15} aria-hidden="true" className="mx-auto" /> : <Unlock size={15} aria-hidden="true" className="mx-auto" />}</button><button type="button" onClick={() => onMove(element.id, 1)} className="min-h-10 min-w-10 rounded-lg hover:bg-[var(--pc-panel)]" aria-label="Move layer up"><ChevronUp size={15} aria-hidden="true" className="mx-auto" /></button><button type="button" onClick={() => onMove(element.id, -1)} className="min-h-10 min-w-10 rounded-lg hover:bg-[var(--pc-panel)]" aria-label="Move layer down"><ChevronDown size={15} aria-hidden="true" className="mx-auto" /></button><button type="button" onClick={() => { onSelect(element.id); onOpenProperties(); }} className="min-h-10 min-w-10 rounded-lg hover:bg-[var(--pc-panel)]" aria-label="Open layer properties"><MoreHorizontal size={15} aria-hidden="true" className="mx-auto" /></button></div>; })}</div></div>; }
-function TemplatesPanel({ library, onApply, onSave }: { library: CoverTemplateSummary[]; onApply: (composition: CoverComposition) => void; onSave: () => void }) { return <div className="p-4"><button type="button" onClick={onSave} className="mb-4 min-h-10 w-full rounded-lg border border-slate-300 px-2 text-[13px] font-medium hover:bg-slate-50">Save current cover as template</button>{library.length ? <div className="space-y-1"><p className="mb-2 text-[13px] font-semibold uppercase tracking-[.12em] text-slate-500">Saved templates</p>{library.map((template) => <button type="button" key={template.id} disabled={!template.composition} onClick={() => template.composition && onApply(template.composition)} className="block min-h-10 w-full truncate rounded-lg px-2 text-left text-[13px] hover:bg-slate-50 disabled:opacity-40">{template.name}</button>)}</div> : <p className="text-[13px] text-slate-500">Save a cover to reuse it in another policy.</p>}</div>; }
-export const CoverPreviewSurface = CoverEditor;

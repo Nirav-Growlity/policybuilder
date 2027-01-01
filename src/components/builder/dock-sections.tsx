@@ -2,13 +2,15 @@
 
 import * as React from "react";
 import { getPolicyProfile } from "@/lib/constants";
+import { withoutKeptCovers } from "@/lib/cover-composition";
 import { useBuilder } from "@/lib/store";
 import { useToast } from "@/components/ui/toast";
-import { generateAndApplyAICover } from "@/components/builder/ai-cover-workflow";
-import { policyCraftExportContext, policyCraftScopeKey, usePolicyCraftScope } from "@/lib/policycraft-client-scope";
+import { generateAutomaticAICover } from "@/components/builder/ai-cover-workflow";
+import { mayGenerateCoverAutomatically } from "@/components/builder/cover-editor-state";
+import { policyCraftExportContext, policyCraftScopeKey, usePolicyCraftScope, whileThisPolicyIsOpen } from "@/lib/policycraft-client-scope";
 
 export function usePolicyDownload() {
-  const { policy, updatePolicy, includeAuthorSignature, authorSignatureDate } = useBuilder();
+  const { policy, includeAuthorSignature, authorSignatureDate } = useBuilder();
   const scope = usePolicyCraftScope((state) => state.scope);
   const { push } = useToast();
   const [exporting, setExporting] = React.useState<"pdf" | "docx" | null>(null);
@@ -16,18 +18,21 @@ export function usePolicyDownload() {
   const download = async (kind: "pdf" | "docx") => {
     const capturedScope = scope;
     const capturedScopeKey = policyCraftScopeKey(capturedScope);
+    const isOpen = whileThisPolicyIsOpen();
     setExporting(kind);
     try {
       const fileBase = (policy.company.name || "Policy").replace(/[^\w\s-]/g, "").replace(/\s+/g, "-");
       const url = kind === "pdf" ? "/api/export/pdf" : "/api/export/docx";
       let policyForExport = policy;
-      if (!policy.aiCoverComposition) {
+      if (mayGenerateCoverAutomatically(useBuilder.getState())) {
         try {
-          const composition = await generateAndApplyAICover(policy, (next) => updatePolicy(() => ({ aiCoverComposition: next, activeCoverVariant: "ai" })), capturedScope);
-          policyForExport = { ...policy, aiCoverComposition: composition, activeCoverVariant: "ai" };
+          await generateAutomaticAICover();
         } catch (cause) {
           push(`${cause instanceof Error ? cause.message : "The AI cover could not be generated."} Exporting the current cover instead.`, "info");
         }
+        // Export the cover the document uses now: the user may have chosen another one meanwhile.
+        const { coverComposition, aiCoverComposition, activeCoverVariant } = useBuilder.getState().policy;
+        if (isOpen()) policyForExport = { ...policy, coverComposition, aiCoverComposition, activeCoverVariant };
       }
       if (policyCraftScopeKey(usePolicyCraftScope.getState().scope) !== capturedScopeKey) throw new Error("The workspace changed during export. Please retry.");
       // Cover and logo assets go up as IDs; the server resolves them (resolveCoverAssets).
@@ -35,7 +40,7 @@ export function usePolicyDownload() {
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ policy: policyForExport, includeAuthorSignature, authorSignatureDate, ...policyCraftExportContext(capturedScope) }),
+        body: JSON.stringify({ policy: withoutKeptCovers(policyForExport), includeAuthorSignature, authorSignatureDate, ...policyCraftExportContext(capturedScope) }),
         cache: "no-store",
       });
       if (!res.ok) throw new Error("Export failed");

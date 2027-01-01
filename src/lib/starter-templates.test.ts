@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { getPolicyProfile } from "./constants";
 import { getStarterTemplate, queryStarterTemplates, STARTER_TEMPLATES } from "./starter-templates";
 
 test("publishes exactly five generic starters for each policy type and profile", () => {
@@ -30,4 +31,14 @@ test("starter search and filters return public catalog data only", () => {
   assert.equal(queryStarterTemplates({ policyType: "living-wage", profile: "evidence-led" }).length, 1);
   assert.equal(queryStarterTemplates({ q: "nonexistent phrase" }).length, 0);
   assert.equal(getStarterTemplate("environmental-standard")?.profile, "standard");
+});
+
+test("the extra focus topics follow the sliced focus areas in every starter", () => {
+  for (const starter of STARTER_TEMPLATES) {
+    const topics = getPolicyProfile(starter.policyType).additionalTopics ?? [];
+    assert.deepEqual(starter.policy.focusAreas.slice(starter.policy.focusAreas.length - topics.length), topics);
+    assert.equal(starter.policy.focusAreas.length - topics.length, Math.min(getPolicyProfile(starter.policyType).focusAreas.length, { essential: 4, standard: 6, compliance: 8, stakeholder: 8, "evidence-led": 10 }[starter.profile]));
+    for (const topic of topics) assert.ok(starter.policy.qualitative[topic]?.length, `${topic} has starter objectives`);
+  }
+  assert.deepEqual(getStarterTemplate("ethics-essential")?.policy.focusAreas.slice(-2), ["Do's and Don'ts", "Policy Violation"]);
 });

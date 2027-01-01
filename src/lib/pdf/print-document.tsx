@@ -3,21 +3,30 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { renderToStaticMarkup } from "react-dom/server.browser";
-import { chromium, type BrowserContext } from "playwright-core";
-import { PDFDocument, PDFDict, PDFName, rgb } from "pdf-lib";
+import { chromium, type BrowserContext, type Page } from "playwright-core";
+import sharp from "sharp";
+import { PDFDocument, PDFArray, PDFDict, PDFName, PDFRef, rgb } from "pdf-lib";
+import { CoverLiveText } from "@/components/policy/cover-layers";
 import { PolicyCoverPreview, PolicyPreview } from "@/components/policy/policy-preview";
+import { coverFontFamilies } from "@/lib/cover-renderer";
+import { fontFaceCssFor } from "@/lib/document-fonts";
 import { getPolicyDocumentTheme, runningLogoFit } from "@/lib/document-themes";
 import { buildDocumentRenderModel, getRunningHeaderBrand, type AuthorApprovalRenderData } from "@/lib/document-render-model";
 import { A4, pageBorderAppliesToPage, pageBorderContentInsetMm, pageFooterVerticalShiftMm, pageHeaderLogoTopMm, pageHeaderMarginMm, pageMarginMm } from "@/lib/page-geometry";
-import type { Policy, PageBorder, ThemeBackground } from "@/lib/types";
+import { decodeLogoDataUrl, fitRunningLogo, prepareRunningLogo, withTrimmedCoverLogos } from "@/lib/running-logo";
+import type { CoverComposition, Policy, PageBorder, ThemeBackground } from "@/lib/types";
 
 let pdfRenderQueue: Promise<void> = Promise.resolve();
-const customCoverCache = new Map<string, Promise<Uint8Array>>();
+const customCoverCache = new Map<string, Promise<CustomCover>>();
 const PDF_CONTEXT_TIMEOUT_MS = 20_000;
 const PDF_PAGE_TIMEOUT_MS = 30_000;
 const PDF_RENDER_TIMEOUT_MS = 65_000;
 const CUSTOM_COVER_RENDER_TIMEOUT_MS = 45_000;
 const PDF_CONTEXT_CLEANUP_TIMEOUT_MS = 2_000;
+/** Custom covers are captured at 288 dpi, so their text prints sharp. */
+const CUSTOM_COVER_SCALE = 3;
+/** Above this a capture holds a photo, which JPEG stores several times smaller. */
+const CUSTOM_COVER_PNG_LIMIT = 700_000;
 const pdfContextClosures = new WeakMap<BrowserContext, Promise<void>>();
 const pdfContextDirectories = new WeakMap<BrowserContext, string>();
 
@@ -41,7 +50,8 @@ function isRecoverablePdfBrowserError(error: unknown): boolean {
     || message.includes("Chromium context creation timed out");
 }
 
-async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<Buffer> {
+async function generatePreviewPdfNow(savedPolicy: Policy, authorApproval?: AuthorApprovalRenderData): Promise<Buffer> {
+  const policy = await withTrimmedCoverLogos(savedPolicy);
   const model = buildDocumentRenderModel(policy, authorApproval);
   const theme = model.theme;
   const brand = getRunningHeaderBrand(policy.company);
@@ -50,10 +60,10 @@ async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorAppr
   const logoHeight = hasLogo ? logoFit.heightMm : 0;
   const horizontalMargin = pageMarginMm(theme.pageBorder);
   const topMargin = hasLogo ? pageHeaderMarginMm(theme.pageBorder, logoHeight) : horizontalMargin;
-  let customCoverData: Uint8Array | undefined;
+  let customCover: CustomCover | undefined;
   if (model.cover.composition) {
     try {
-      customCoverData = await getCachedCustomCoverPng(policy, model);
+      customCover = await getCachedCustomCover(policy, model);
     } catch (error) {
       // Keep PDF preview/export available if the optional full-bleed cover
       // raster takes too long. PolicyPreview will render the editable cover
@@ -61,8 +71,14 @@ async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorAppr
       console.warn("Custom cover rasterization failed; using the in-flow cover fallback.", error);
     }
   }
-  const customCoverPng = customCoverData ? `data:image/png;base64,${Buffer.from(customCoverData).toString("base64")}` : undefined;
-  const markup = await inlinePublicAssets(renderToStaticMarkup(<PolicyPreview policy={policy} customCoverPng={customCoverPng} authorApproval={authorApproval} />));
+  const customCoverData = customCover?.picture;
+  const customCoverPng = customCoverData ? `data:image/${isJpeg(customCoverData) ? "jpeg" : "png"};base64,${Buffer.from(customCoverData).toString("base64")}` : undefined;
+  // Blank margins are cropped so a left logo starts at the text margin, on the
+  // standard cover and in the running header alike.
+  const logoSource = brand.kind === "logo" ? decodeLogoDataUrl(brand.source) : null;
+  const preparedLogo = logoSource ? await prepareRunningLogo(logoSource) : null;
+  const preparedLogoUrl = preparedLogo ? `data:${preparedLogo.mime};base64,${preparedLogo.content.toString("base64")}` : undefined;
+  const markup = await inlinePublicAssets(renderToStaticMarkup(<PolicyPreview policy={policy} customCoverPng={customCoverPng} coverLogo={preparedLogoUrl} authorApproval={authorApproval} />));
   const { context } = await createPdfContextWithTimeout();
   try {
     const page = await withTimeout(
@@ -80,34 +96,90 @@ async function generatePreviewPdfNow(policy: Policy, authorApproval?: AuthorAppr
       });
       const escape = (s: string) => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
       const logoPosition = policy.logoPosition || theme.defaults.logoPosition;
-      const logo = brand.kind === "logo" && /^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,/i.test(brand.source)
-        ? `<img src="${brand.source}" style="display:block;width:auto;height:auto;max-width:${logoFit.widthMm}mm;max-height:${logoFit.heightMm}mm;object-fit:contain;" alt=""/>`
+      // Drawn at its contained size, against the edge of its box.
+      const logoSize = preparedLogo ? fitRunningLogo(preparedLogo, logoFit) : null;
+      const logo = preparedLogo && logoSize
+        ? `<img src="${preparedLogoUrl}" style="display:block;width:${logoSize.widthMm}mm;height:${logoSize.heightMm}mm;" alt=""/>`
         : brand.kind === "name" ? `<span>${escape(brand.text)}</span>` : "";
       const headerInset = pageBorderContentInsetMm(theme.pageBorder);
       const logoTop = pageHeaderLogoTopMm(theme.pageBorder);
       const logoCenter = logoTop + (hasLogo ? logoHeight / 2 : 2);
-      const headerStyle = `box-sizing:border-box;font-family:Arial;font-size:8px;color:${theme.colors.muted};width:calc(100% - ${headerInset * 2}mm);height:${topMargin}mm;margin:0 ${headerInset}mm;position:relative;display:block;overflow:visible;`;
+      // The header lines up with the text, not with the border the footer sits inside.
+      const headerStyle = `box-sizing:border-box;font-family:Arial;font-size:8px;color:${theme.colors.muted};width:calc(100% - ${horizontalMargin * 2}mm);height:${topMargin}mm;margin:0 ${horizontalMargin}mm;position:relative;display:block;overflow:visible;`;
       const footerHeight = theme.pageBorder.enabled ? Math.max(10, headerInset - 2) : 10;
       const footerShift = pageFooterVerticalShiftMm(theme.pageBorder);
       const footerFontFamily = `'${model.typography.fontFamily.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
       const footerStyle = `box-sizing:border-box;font-family:${footerFontFamily};font-size:10px;font-weight:500;color:${theme.colors.ink};border-top:1px solid ${theme.colors.line};padding-top:2mm;width:calc(100% - ${headerInset * 2}mm);height:${footerHeight}mm;margin:0 ${headerInset}mm;display:grid;grid-template-columns:1fr 1.5fr 1fr;align-items:center;gap:8mm;position:relative;transform:translateY(-${footerShift}mm);`;
       const brandPosition = logoPosition === "right" ? "right:0;" : logoPosition === "center" ? "left:50%;" : "left:0;";
-      const brandMarkup = `<span style="position:absolute;top:${logoCenter}mm;width:${logoFit.widthMm}mm;height:${logoFit.heightMm}mm;display:flex;align-items:center;justify-content:center;transform:${logoPosition === "center" ? "translate(-50%,-50%)" : "translateY(-50%)"};${brandPosition}">${logo}</span>`;
+      const brandJustify = logoPosition === "right" ? "flex-end" : logoPosition === "center" ? "center" : "flex-start";
+      const brandMarkup = `<span style="position:absolute;top:${logoCenter}mm;width:${logoFit.widthMm}mm;height:${logoFit.heightMm}mm;display:flex;align-items:center;justify-content:${brandJustify};text-align:${logoPosition};transform:${logoPosition === "center" ? "translate(-50%,-50%)" : "translateY(-50%)"};${brandPosition}">${logo}</span>`;
       const reviewInfo = model.footer.reviewDate;
-      const output = await page.pdf({ format: "A4", printBackground: true, preferCSSPageSize: true, displayHeaderFooter: true,
+      const printOptions = { format: "A4", printBackground: true, preferCSSPageSize: true, displayHeaderFooter: true,
         headerTemplate: `<div style="${headerStyle}">${brandMarkup}</div>`,
         footerTemplate: `<div style="${footerStyle}"><span><b>Document No.</b> ${escape(model.footer.documentNumber)}</span><span style="text-align:center;"><b>Next Review</b> ${escape(reviewInfo)}</span><span style="text-align:right;"><b>Page</b> <span class="pageNumber"></span> / <span class="totalPages"></span></span></div>`,
         margin: { top: `${topMargin}mm`, right: `${horizontalMargin}mm`, bottom: `${horizontalMargin}mm`, left: `${horizontalMargin}mm` },
-      });
+      } as const;
+      let output = await page.pdf(printOptions);
       if (!output.length || output.subarray(0, 5).toString() !== "%PDF-") throw new Error("Invalid PDF output");
-      return finalizePdf(output, theme.background, policy.company.companyLogo ? topMargin : 0, customCoverData, theme.pageBorder, theme.colors.primary);
+      // The contents page cannot know its pages until the document is laid out:
+      // print once, read where each section landed, fill the (fixed-width) slots, print again.
+      if (await fillContentsPageNumbers(page, output)) {
+        output = await page.pdf(printOptions);
+        if (!output.length || output.subarray(0, 5).toString() !== "%PDF-") throw new Error("Invalid PDF output");
+      }
+      return finalizePdf(output, theme.background, policy.company.companyLogo ? topMargin : 0, customCover, theme.pageBorder, theme.colors.primary);
     })(), PDF_RENDER_TIMEOUT_MS, () => { void closePdfContext(context); }, "PDF rendering timed out");
   } finally {
     await closePdfContext(context);
   }
 }
 
-async function getCachedCustomCoverPng(policy: Policy, model: ReturnType<typeof buildDocumentRenderModel>): Promise<Uint8Array> {
+/**
+ * The 1-based page each in-document link target (`<a href="#id">`) landed on.
+ * Chromium writes every target as a named destination in the catalog, whose
+ * first element is the page object.
+ */
+export async function readSectionPages(bytes: Uint8Array, ids: readonly string[]): Promise<Map<string, number>> {
+  const pdf = await PDFDocument.load(bytes, { updateMetadata: false });
+  const dests = pdf.catalog.lookupMaybe(PDFName.of("Dests"), PDFDict);
+  const pageByRef = new Map(pdf.getPages().map((page, index) => [page.ref.tag, index + 1]));
+  const pages = new Map<string, number>();
+  if (!dests) return pages;
+  for (const id of ids) {
+    let destination = dests.lookup(PDFName.of(id));
+    if (destination instanceof PDFDict) destination = destination.lookup(PDFName.of("D"));
+    const target = destination instanceof PDFArray ? destination.get(0) : undefined;
+    const number = target instanceof PDFRef ? pageByRef.get(target.tag) : undefined;
+    if (number) pages.set(id, number);
+  }
+  return pages;
+}
+
+/**
+ * Writes each contents entry's page into its slot, from a PDF of the page as it
+ * is now. False when there is no contents page or a page could not be read, so
+ * the document is printed once with the slots empty rather than failing.
+ */
+async function fillContentsPageNumbers(page: Page, printed: Uint8Array): Promise<boolean> {
+  try {
+    const ids = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>("[data-toc-page]"), slot => slot.dataset.tocPage!));
+    if (!ids.length) return false;
+    const pages = await readSectionPages(printed, ids);
+    if (pages.size !== new Set(ids).size) return false;
+    await page.evaluate(entries => {
+      for (const [id, number] of entries) document.querySelectorAll<HTMLElement>("[data-toc-page]").forEach(slot => { if (slot.dataset.tocPage === id) slot.textContent = String(number); });
+    }, [...pages]);
+    return true;
+  } catch (error) {
+    console.warn("Contents page numbers could not be read; printing without them.", error instanceof Error ? error.message : String(error));
+    return false;
+  }
+}
+
+/** `words` is a one-page PDF with the cover's text at its place, to lie under the picture. */
+type CustomCover = { picture: Uint8Array; words?: Uint8Array };
+
+async function getCachedCustomCover(policy: Policy, model: ReturnType<typeof buildDocumentRenderModel>): Promise<CustomCover> {
   const key = JSON.stringify({
     cover: model.cover,
     theme: model.theme,
@@ -117,7 +189,7 @@ async function getCachedCustomCoverPng(policy: Policy, model: ReturnType<typeof 
   });
   const cached = customCoverCache.get(key);
   if (cached) return cached;
-  const pending = renderCustomCoverPng(policy).catch(error => {
+  const pending = renderCustomCover(policy, model.cover.composition!).catch(error => {
     customCoverCache.delete(key);
     throw error;
   });
@@ -126,9 +198,12 @@ async function getCachedCustomCoverPng(policy: Policy, model: ReturnType<typeof 
   return pending;
 }
 
-async function renderCustomCoverPng(policy: Policy): Promise<Uint8Array> {
+async function renderCustomCover(policy: Policy, composition: CoverComposition): Promise<CustomCover> {
+  const wordsMarkup = composition.authored
+    ? await inlinePublicAssets(renderToStaticMarkup(<><style>{fontFaceCssFor(coverFontFamilies(policy, composition))}</style><CoverLiveText composition={composition} policy={policy} /></>))
+    : undefined;
   const markup = await inlinePublicAssets(renderToStaticMarkup(<PolicyCoverPreview policy={policy} />));
-  const { context } = await createPdfContextWithTimeout();
+  const { context } = await createPdfContextWithTimeout(CUSTOM_COVER_SCALE);
   try {
     return await withTimeout((async () => {
       const page = await withTimeout(
@@ -141,6 +216,8 @@ async function renderCustomCoverPng(policy: Policy): Promise<Uint8Array> {
       await page.route(/^https?:/, route => route.abort());
       await page.setContent(`<!doctype html><html><head><meta charset="utf-8"/></head><body>${markup}<style>
         html,body { margin:0!important; padding:0!important; width:210mm; height:297mm; overflow:hidden; background:#fff; }
+        /* The preview fades in; a capture taken during that would print a faded cover. */
+        .policy-preview-document { animation:none!important; opacity:1!important; }
         .cover-preview-only { width:210mm!important; height:297mm!important; max-width:none!important; overflow:hidden!important; box-shadow:none!important; }
         .cover-preview-only > .policy-cover { width:210mm!important; height:297mm!important; min-height:297mm!important; max-height:297mm!important; overflow:hidden!important; }
         .cover-preview-only .policy-custom-cover { width:210mm!important; height:297mm!important; min-height:297mm!important; max-height:297mm!important; page-break-after:none!important; }
@@ -151,15 +228,23 @@ async function renderCustomCoverPng(policy: Policy): Promise<Uint8Array> {
       });
       const cover = page.locator(".policy-custom-cover");
       if (!(await cover.count())) throw new Error("Custom cover could not be rendered");
-      return await cover.screenshot({ type: "png" });
+      // A4 is not a whole number of pixels. Leave out the last, partly covered
+      // row and column, which would print as a pale line at the paper edge.
+      const wholePixels = (mm: number) => Math.floor(mm * 96 / 25.4 * CUSTOM_COVER_SCALE);
+      const png = await sharp(await cover.screenshot({ type: "png" })).extract({ left: 0, top: 0, width: wholePixels(210), height: wholePixels(297) }).png().toBuffer();
+      const picture = png.length > CUSTOM_COVER_PNG_LIMIT ? await sharp(png).jpeg({ quality: 90, chromaSubsampling: "4:4:4" }).toBuffer() : png;
+      if (!wordsMarkup) return { picture };
+      await page.setContent(`<!doctype html><html><head><meta charset="utf-8"/></head><body style="margin:0">${wordsMarkup}</body></html>`, { waitUntil: "load", timeout: 20000 });
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      return { picture, words: await page.pdf({ width: "210mm", height: "297mm", printBackground: false, pageRanges: "1" }) };
     })(), CUSTOM_COVER_RENDER_TIMEOUT_MS, () => { void closePdfContext(context); }, "Custom cover rasterization timed out");
   } finally {
     await closePdfContext(context);
   }
 }
 
-async function createPdfContextWithTimeout(): Promise<{ context: BrowserContext }> {
-  const pending = createPdfContext();
+async function createPdfContextWithTimeout(scale = 1): Promise<{ context: BrowserContext }> {
+  const pending = createPdfContext(scale);
   try {
     return await withTimeout(pending, PDF_CONTEXT_TIMEOUT_MS, () => undefined, "Chromium context creation timed out");
   } catch (error) {
@@ -210,11 +295,11 @@ function withSerializedPdfRender<T>(render: () => Promise<T>): Promise<T> {
   return previous.then(render).finally(release);
 }
 
-async function createPdfContext(): Promise<{ context: BrowserContext }> {
+async function createPdfContext(deviceScaleFactor: number): Promise<{ context: BrowserContext }> {
   const userDataDir = path.join(tmpdir(), `policycraft-pdf-${randomUUID()}`);
   try {
     const launch = await getChromeLaunchOptions();
-    const context = await chromium.launchPersistentContext(userDataDir, { ...launch, headless: true, timeout: 15000 });
+    const context = await chromium.launchPersistentContext(userDataDir, { ...launch, headless: true, timeout: 15000, deviceScaleFactor });
     pdfContextDirectories.set(context, userDataDir);
     return { context };
   } catch (error) {
@@ -263,14 +348,22 @@ function paintPageBackground(pdf: PDFDocument, background: ThemeBackground, cove
 /** Paint the saved cover over the complete first PDF page, including print margins and furniture. */
 export async function applyCustomCoverPage(bytes: Uint8Array, coverData: Uint8Array): Promise<Buffer> {
   const pdf = await PDFDocument.load(bytes);
-  await drawCustomCover(pdf, coverData);
+  await drawCustomCover(pdf, { picture: coverData });
   return Buffer.from(await pdf.save());
 }
 
-async function drawCustomCover(pdf: PDFDocument, coverData: Uint8Array): Promise<void> {
+function isJpeg(data: Uint8Array): boolean {
+  return data[0] === 0xff && data[1] === 0xd8;
+}
+
+async function drawCustomCover(pdf: PDFDocument, { picture, words }: CustomCover): Promise<void> {
   const page = pdf.getPages()[0];
   if (!page) return;
-  const image = await pdf.embedPng(coverData);
+  if (words) {
+    const [text] = await pdf.embedPdf(words, [0]);
+    page.drawPage(text, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
+  }
+  const image = await (isJpeg(picture) ? pdf.embedJpg(picture) : pdf.embedPng(picture));
   page.drawImage(image, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
 }
 
@@ -291,12 +384,12 @@ function drawPageBorders(pdf: PDFDocument, border: PageBorder, primary: string):
   }
 }
 
-async function finalizePdf(bytes: Uint8Array, background: ThemeBackground, coverHeaderMm: number, coverData: Uint8Array | undefined, border: PageBorder, primary: string): Promise<Buffer> {
+async function finalizePdf(bytes: Uint8Array, background: ThemeBackground, coverHeaderMm: number, cover: CustomCover | undefined, border: PageBorder, primary: string): Promise<Buffer> {
   const shouldPaintBackground = !(background.kind === "solid" && background.color.toUpperCase() === "#FFFFFF" && !coverHeaderMm);
-  if (!shouldPaintBackground && !coverData && !border.enabled) return Buffer.from(bytes);
+  if (!shouldPaintBackground && !cover && !border.enabled) return Buffer.from(bytes);
   const pdf = await PDFDocument.load(bytes);
   if (shouldPaintBackground) paintPageBackground(pdf, background, coverHeaderMm);
-  if (coverData) await drawCustomCover(pdf, coverData);
+  if (cover) await drawCustomCover(pdf, cover);
   if (border.enabled) drawPageBorders(pdf, border, primary);
   return Buffer.from(await pdf.save());
 }
@@ -311,7 +404,7 @@ async function getChromeLaunchOptions(): Promise<{ executablePath: string; args?
   return { executablePath: await findChrome() };
 }
 
-async function findChrome(): Promise<string> {
+export async function findChrome(): Promise<string> {
   const candidates = process.env.POLICY_PDF_CHROME_PATH ? [process.env.POLICY_PDF_CHROME_PATH] : ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe", "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe", "/usr/bin/chromium", "/usr/bin/google-chrome"];
   for (const candidate of candidates) { try { await access(candidate); return candidate; } catch { /* next browser */ } }
   throw new Error("Set POLICY_PDF_CHROME_PATH to an installed Chromium browser.");
@@ -348,6 +441,8 @@ export function createPrintDocument(markup: string, policy: Policy, topMargin = 
     [data-collection="professional"] .professional-cover-frame { min-height:0; }
     [data-collection="professional"] .professional-meta { break-inside:avoid; flex-shrink:0; }
     .policy-toc { break-after:page; }
+    /* A fixed-width slot, so filling in the page number between the two prints cannot reflow the entry. */
+    [data-collection="professional"] .professional-toc .toc-page { display:block; flex:0 0 8mm; margin-left:auto; text-align:right; font-size:inherit; font-variant-numeric:tabular-nums; }
     .policy-running-header { display:none; }
     .policy-main { padding:0; }
     [data-collection="professional"] .policy-acknowledgement { width:100%; max-width:none; margin:0!important; padding:27pt 0 0!important; border:0!important; outline:0!important; box-shadow:none!important; background:transparent!important; }

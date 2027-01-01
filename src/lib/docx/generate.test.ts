@@ -1,10 +1,14 @@
+import { parseDocxWithImages } from "./parse";
 import assert from "node:assert/strict";
 import test from "node:test";
 import JSZip from "jszip";
 import sharp from "sharp";
+import { savedAICover } from "../../scripts/saved-ai-cover";
+import { toAuthoredCover } from "../authored-cover";
 import { documentHex, DOCUMENT_THEMES, getPolicyDocumentTheme } from "../document-themes";
 import { pageFooterDistanceMm } from "../page-geometry";
 import { templatePreviewPolicy } from "../sample-policies";
+import type { Policy } from "../types";
 import { generateDocx } from "./generate";
 import { FONT_FAMILY_OPTIONS, pickerFontFamilies } from "../typography";
 import { fontFaceCssFor } from "../document-fonts";
@@ -128,7 +132,7 @@ test("professional Word contents spacing matches the PDF and keeps its links", a
   const contents = paragraphs[contentsIndex];
   const tocRows: string[] = [];
   for (const paragraph of paragraphs.slice(contentsIndex + 1)) {
-    if (paragraph.includes('w:anchor="standard-')) tocRows.push(paragraph);
+    if (paragraph.includes('w:anchor="standard_') || paragraph.includes('w:anchor="acknowledgement"')) tocRows.push(paragraph);
     else if (tocRows.length) break;
   }
   assert.ok(tocRows.length > 0, "professional contents links should remain present");
@@ -140,8 +144,9 @@ test("professional Word contents spacing matches the PDF and keeps its links", a
     assert.match(row, /<w:sz w:val="21"\/>/, "TOC labels should use 10.5pt text");
     assert.doesNotMatch(row, /<w:pBdr/, "professional TOC rows should not have decorative separators");
   }
-  assert.ok(tocRows.some((row) => row.includes('w:anchor="standard-focus"')), "the Focus Areas TOC anchor should remain intact");
-  assert.ok(!tocRows.some((row) => row.includes('w:anchor="standard-acknowledgement"')), "the existing professional TOC entry set should remain unchanged");
+  assert.ok(tocRows.some((row) => row.includes('w:anchor="standard_focus"')), "the Focus Areas TOC anchor should remain intact");
+  assert.ok(tocRows.some((row) => row.includes('w:anchor="acknowledgement"')), "the acknowledgement closes the contents");
+  assert.equal((await contentsHeaders(zip)).join("").match(/PAGEREF \w+ \\h/g)?.length, tocRows.length, "every row has its page number in the contents header");
 });
 
 test("quantitative Word output groups repeated areas and omits metadata columns", async () => {
@@ -262,7 +267,7 @@ test("except-cover Word borders use the native not-first-page display", async ()
   assert.match(border, /w:display="notFirstPage"/);
 });
 
-test("Word standard cover shows logo and policy title while keeping document details in the footer", async () => {
+test("Word standard cover shows the logo, the policy title and the two document lines", async () => {
   const policy = templatePreviewPolicy("standard-pack", "environmental");
   policy.coverComposition = undefined;
   policy.aiCoverComposition = undefined;
@@ -275,14 +280,15 @@ test("Word standard cover shows logo and policy title while keeping document det
 
   const zip = await JSZip.loadAsync(await generateDocx(policy));
   const document = await zip.file("word/document.xml")!.async("string");
-  const cover = document.slice(0, document.indexOf('<w:br w:type="page"/>'));
+  const cover = document.slice(0, document.indexOf("<w:sectPr"));
   const footerName = Object.keys(zip.files).find((name) => /^word\/footer\d+\.xml$/.test(name));
   assert.ok(footerName, "Word output should retain a document footer");
   const footer = await zip.file(footerName!)!.async("string");
 
   assert.match(document, /Environmental Policy/);
   assert.match(document, /Company logo/);
-  assert.doesNotMatch(cover, /Name Hidden By Logo|DOCUMENT NO\.|EFFECTIVE DATE|NEXT REVIEW|REVISION|FOOTER-DOC-991|FOOTER-DATE-992|FOOTER-REV-993|FOOTER-REVIEW-994/);
+  assert.doesNotMatch(cover, /Name Hidden By Logo|DOCUMENT NO\.|NEXT REVIEW|FOOTER-DOC-991|FOOTER-REVIEW-994/);
+  assert.match(cover, /Environmental Policy[\s\S]*Effective date: FOOTER-DATE-992[\s\S]*Revision no\.: FOOTER-REV-993/);
   assert.match(footer, /FOOTER-DOC-991/);
   assert.match(footer, /FOOTER-REVIEW-994/);
 });
@@ -331,7 +337,7 @@ test("Word quantitative numbers match area-heading typography and primary color"
   policy.visualStyle = "modern";
   const zip = await JSZip.loadAsync(await generateDocx(policy));
   const document = await zip.file("word/document.xml")!.async("string");
-  const quantitativeStart = document.indexOf('<w:bookmarkStart w:name="standard-quantitative"');
+  const quantitativeStart = document.indexOf('<w:bookmarkStart w:name="standard_quantitative"');
   assert.ok(quantitativeStart >= 0, "quantitative heading bookmark is missing");
   const quantitative = document.slice(quantitativeStart);
   const runFor = (text: string) => quantitative.match(new RegExp(`<w:r>[\\s\\S]*?<w:color w:val="([^"]+)"[\\s\\S]*?<w:sz w:val="(\\d+)"[\\s\\S]*?<w:t[^>]*>${text}[\\s\\S]*?</w:t>[\\s\\S]*?</w:r>`));
@@ -347,7 +353,7 @@ test("Word professional section headings exceed subsection headings", async () =
   const policy = templatePreviewPolicy("standard-pack", "environmental");
   const zip = await JSZip.loadAsync(await generateDocx(policy));
   const document = await zip.file("word/document.xml")!.async("string");
-  const headingStart = document.indexOf('<w:bookmarkStart w:name="standard-focus"');
+  const headingStart = document.indexOf('<w:bookmarkStart w:name="standard_focus"');
   assert.ok(headingStart >= 0, "professional focus heading bookmark is missing");
   const heading = document.slice(headingStart, document.indexOf("</w:p>", headingStart) + 6);
   const focusRows = document.slice(headingStart + heading.length);
@@ -367,7 +373,7 @@ test("Word professional qualitative numbers match their area-heading size", asyn
   const policy = templatePreviewPolicy("standard-pack", "environmental");
   const zip = await JSZip.loadAsync(await generateDocx(policy));
   const document = await zip.file("word/document.xml")!.async("string");
-  const qualitativeStart = document.indexOf('<w:bookmarkStart w:name="standard-qualitative"');
+  const qualitativeStart = document.indexOf('<w:bookmarkStart w:name="standard_qualitative"');
   assert.ok(qualitativeStart >= 0, "professional qualitative heading bookmark is missing");
   const qualitative = document.slice(qualitativeStart);
   const headingEnd = qualitative.indexOf("</w:p>") + 6;
@@ -435,10 +441,11 @@ test("custom cover is embedded as the first-page image", async () => {
   const media = Object.keys(zip.files).filter((name) => name.startsWith("word/media/") && name.endsWith(".png"));
   assert.ok(media.length, "custom cover PNG should be embedded");
   const document = await zip.file("word/document.xml")!.async("string");
-  assert.match(document, /<w:br w:type="page"\/>/);
-  const sectionBreak = document.indexOf("<w:sectPr>");
-  const firstPageBreak = document.indexOf('<w:br w:type="page"/>');
-  assert.ok(sectionBreak >= 0 && firstPageBreak > sectionBreak, "custom cover must not add a blank page before the next section");
+  // Cover, contents and body are Word sections; a page break beside a section break would add a blank page.
+  const covers = document.split(/<w:sectPr[ >]/);
+  assert.equal(covers.length - 1, 3);
+  assert.ok(covers[1].includes(">Contents</w:t>"), "the contents follow the cover directly");
+  assert.doesNotMatch(document, /<w:br w:type="page"\/>/, "custom cover must not add a blank page before the next section");
   const backgroundAnchor = document.match(/<wp:anchor[^>]*relativeHeight="1"[^>]*>[^]*?<wp:docPr[^>]*Custom cover background[^]*?<\/wp:anchor>/)?.[0] || "";
   assert.match(backgroundAnchor, /behindDoc="1"/, "custom cover artwork must stay behind editable Word layers");
   assert.match(document, /<wp:positionH relativeFrom="page"><wp:posOffset>0<\/wp:posOffset><\/wp:positionH>/, "the cover image should start at the page's left edge");
@@ -473,7 +480,7 @@ test("custom cover keeps decorative layers but renders only logo and policy titl
   const backgroundPixel = await sharp(coverEntries[0].bytes).extract({ left: 300, top: 300, width: 1, height: 1 }).removeAlpha().raw().toBuffer();
   assert.ok(backgroundPixel.every((channel) => channel > 250), "cover layers should not be baked into the background image");
   const document = await zip.file("word/document.xml")!.async("string");
-  const cover = document.slice(0, document.indexOf('<w:br w:type="page"/>'));
+  const cover = document.slice(0, document.indexOf("<w:sectPr"));
   assert.doesNotMatch(document, /<undefined>/, "custom cover layers must not add invalid XML wrappers");
   assert.match(document, /<w:txbxContent>[\s\S]*Environmental Policy[\s\S]*<\/w:txbxContent>/, "policy title should remain editable text");
   assert.doesNotMatch(cover, /Editable Cover Ltd/, "the company name should not duplicate the available logo");
@@ -491,6 +498,42 @@ test("custom cover keeps decorative layers but renders only logo and policy titl
     { relativeHeight: 199, behindDoc: "0", description: "Company logo" },
   ], "editable cover media must remain in front of the page artwork");
   assert.doesNotMatch(document, /Hidden cover layer/, "hidden cover layers should not be exported");
+});
+
+test("an authored cover becomes separate Word layers in its own stacking order", async () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  const box = { rotation: 0, opacity: 1, visible: true, locked: false };
+  const text = { ...box, type: "text", fontFamily: "Arial", fontSize: 20, color: "#123456", bold: false, italic: false, underline: false, align: "left", lineHeight: 1, letterSpacing: 0 };
+  policy.coverComposition = {
+    schemaVersion: 1, authored: true, sourceTemplateId: "custom",
+    background: { color: "#FFFFFF", fit: "cover", focalPoint: { x: 50, y: 50 } },
+    elements: [
+      { ...text, id: "faded", x: 20, y: 20, width: 100, height: 30, zIndex: 5, opacity: 0.4, verticalAlign: "bottom", content: { kind: "literal", text: "Faded" } },
+      // The same number as the text below it: order in the list decides.
+      { ...box, id: "bleeding", type: "shape", shape: "rectangle", x: -20, y: 40, width: 100, height: 25.4, zIndex: 5, fill: "#336699", stroke: null, strokeWidth: 0, cornerRadius: 0 },
+      { ...text, id: "turned", x: 20, y: 100, width: 60, height: 20, rotation: -90, zIndex: 6, content: { kind: "literal", text: "Turned" } },
+    ],
+  } as unknown as Policy["coverComposition"];
+  const zip = await JSZip.loadAsync(await generateDocx(policy));
+  const document = await zip.file("word/document.xml")!.async("string");
+
+  const faded = document.match(/<v:shape[^>]*id="cover-text-faded"[\s\S]*?<\/v:shape>/)?.[0] ?? "";
+  // Every second number: the one below a text is for its highlight band.
+  assert.match(faded, /z-index:102;/);
+  assert.match(faded, /v-text-anchor:bottom/);
+  assert.match(faded, /<w14:alpha w14:val="60000"\/>/, "Word ignores a text box's own opacity");
+  assert.match(faded, /w:line="400" w:lineRule="exact"/, "lines are as tall as in the preview");
+
+  const shape = [...document.matchAll(/<wp:anchor[\s\S]*?<\/wp:anchor>/g)].map(([anchor]) => anchor).find((anchor) => anchor.includes("Cover shape")) ?? "";
+  assert.match(shape, /relativeHeight="104"/);
+  assert.match(shape, /<wp:positionH[^>]*><wp:posOffset>0</, "a bleeding shape is cropped to the page");
+  const media = await Promise.all(Object.keys(zip.files).filter((name) => /^word\/media\/.*\.png$/.test(name)).map(async (name) => sharp(await zip.file(name)!.async("nodebuffer")).metadata()));
+  // 80 mm of the shape is on the page, plus a pixel for its edge.
+  assert.ok(media.some(({ width = 0, height = 0 }) => Math.abs(width - 80 / 25.4 * 300) < 4 && Math.abs(height - 300) < 5), "shapes are drawn at 300 dpi");
+
+  const turned = document.match(/<wps:wsp[\s\S]*?<\/wps:wsp>/)?.[0] ?? "";
+  assert.match(turned, /rot="16200000"/, "VML would leave the letters upright");
+  assert.match(turned, />Turned</);
 });
 
 test("custom cover text boxes encode horizontal alignment in the VML textbox", async () => {
@@ -534,6 +577,41 @@ test("custom cover text boxes encode horizontal alignment in the VML textbox", a
   assert.doesNotMatch(document, /<v:shape[^>]*style="[^"]*text-align:/, "VML shape style should not include text-align as it causes horizontal double-offset in Word");
   assert.match(document, /<v:textbox[^>]*style="[^"]*mso-fit-shape-to-text:f;v-text-anchor:top[^"]*"/, "Word must retain the saved box dimensions and top alignment");
   assert.match(document, /<w10:wrap type="none" anchorx="page" anchory="page"\/>/, "Word VML text boxes should not participate in document flow");
+});
+
+test("Word gives strokes that reach past their letter room at the sides", async () => {
+  const policy = templatePreviewPolicy("standard-pack", "ethics");
+  policy.activeCoverVariant = "manual";
+  policy.coverComposition = {
+    schemaVersion: 1, authored: true, sourceTemplateId: "custom",
+    background: { color: "#FFFFFF", fit: "cover", focalPoint: { x: 50, y: 50 } },
+    elements: [{ id: "title", type: "text", x: 20, y: 70, width: 100, height: 30, rotation: 0, opacity: 1, zIndex: 1, visible: true, locked: false, content: { kind: "literal", text: "Well" }, fontFamily: "Caveat", fontSize: 60, color: "#123456", bold: true, italic: false, underline: false, align: "left", lineHeight: 1, letterSpacing: 0 }],
+  };
+  const document = await (await JSZip.loadAsync(await generateDocx(policy))).file("word/document.xml")!.async("string");
+  const [, left, inset] = document.match(/margin-left:([\d.]+)pt[\s\S]*?<v:textbox inset="([\d.]+)pt/)!.map(Number);
+  assert.ok(inset > 10, `only ${inset} pt at the sides`);
+  assert.ok(Math.abs(left + inset - 20 * 72 / 25.4) < 0.05, "the words moved");
+});
+
+test("Word gives a single low line of Hindi a taller row around the same baseline, and leaves other text alone", async () => {
+  const boxOf = async (value: string, lineHeight: number) => {
+    const policy = templatePreviewPolicy("standard-pack", "ethics");
+    policy.activeCoverVariant = "manual";
+    policy.coverComposition = {
+      schemaVersion: 1, authored: true, sourceTemplateId: "custom",
+      background: { color: "#FFFFFF", fit: "cover", focalPoint: { x: 50, y: 50 } },
+      elements: [{ id: "title", type: "text", x: 20, y: 70, width: 150, height: 30, rotation: 0, opacity: 1, zIndex: 1, visible: true, locked: false, content: { kind: "literal", text: value }, fontFamily: "Arial", fontSize: 20, color: "#123456", bold: false, italic: false, underline: false, align: "left", lineHeight, letterSpacing: 0 }],
+    };
+    const document = await (await JSZip.loadAsync(await generateDocx(policy))).file("word/document.xml")!.async("string");
+    const [, top, inset, line] = document.match(/id="cover-text-title"[\s\S]*?margin-top:([\d.-]+)pt[\s\S]*?<v:textbox inset="[\d.]+(?:pt)?,([\d.-]+)pt[\s\S]*?w:line="(\d+)"/)!.map(Number);
+    // Word puts the baseline at 80% of an exact line.
+    return { line: line / 20, baseline: top + inset + line / 20 * 0.8 };
+  };
+  const hindi = await boxOf("\u0928\u0940\u0924\u093F", 0.9), latin = await boxOf("Policy", 0.9);
+  assert.equal(latin.line, 18);
+  assert.ok(hindi.line >= 27, `${hindi.line} pt`);
+  assert.ok(Math.abs(hindi.baseline - latin.baseline) < 0.1, `${hindi.baseline} and ${latin.baseline}`);
+  assert.equal((await boxOf("\u0928\u0940\u0924\u093F", 1.5)).line, 30);
 });
 
 test("AI cover keeps editable Word text layers over its full-page artwork", async () => {
@@ -677,4 +755,168 @@ test("justified Word tables keep label columns start-aligned and justify the pro
   const paragraphContaining = (text: string) => [...document.matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g)].map((match) => match[0]).find((paragraph) => paragraph.includes(text)) || "";
   assert.match(paragraphContaining("Waste Management &amp; Pollution Control"), /<w:jc w:val="left"\/>/);
   assert.doesNotMatch(paragraphContaining("Follow environmental procedures"), /<w:jc /, "the prose cell inherits the justified document default");
+});
+
+// A 5:1 logo with a transparent border, as designers export them.
+async function paddedWideLogo() {
+  const art = await sharp({ create: { width: 500, height: 100, channels: 4, background: { r: 18, g: 104, b: 69, alpha: 1 } } })
+    .composite([{ input: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><rect width="200" height="60" fill="#F2B33D"/></svg>'), left: 40, top: 20 }]).png().toBuffer();
+  const padded = await sharp(art).extend({ top: 60, bottom: 60, left: 100, right: 100, background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer();
+  return `data:image/png;base64,${padded.toString("base64")}`;
+}
+async function defaultHeader(zip: JSZip) {
+  const document = await zip.file("word/document.xml")!.async("string");
+  const relationships = await zip.file("word/_rels/document.xml.rels")!.async("string");
+  const id = document.match(/<w:headerReference w:type="default" r:id="([^"]+)"/)![1];
+  const target = relationships.match(new RegExp(`<Relationship[^>]*Id="${id}"[^>]*Target="([^"]+)"`))![1];
+  return zip.file(`word/${target}`)!.async("string");
+}
+const firstExtent = (xml: string) => xml.slice(xml.indexOf("<wp:inline")).match(/<wp:extent[^>]*cx="(\d+)"[^>]*cy="(\d+)"/)!.slice(1).map((value) => Number(value) / 9525);
+
+test("the Word running logo is cropped to its artwork and fitted to the 46 x 12 mm box at its position edge", async () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  policy.company.companyLogo = await paddedWideLogo();
+  for (const [position, alignment] of [["left", "left"], ["center", "center"], ["right", "right"]] as const) {
+    policy.logoPosition = position;
+    const header = await defaultHeader(await JSZip.loadAsync(await generateDocx(policy)));
+    const [width, height] = firstExtent(header);
+    // 46 mm = 174 px wide, and the 500 x 100 artwork keeps its 5:1 shape (not the 700 x 220 file).
+    assert.ok(Math.abs(width - 174) <= 1, `width ${width}`);
+    assert.ok(Math.abs(width / height - 5) < 0.25, `${width} x ${height}`);
+    assert.match(header, new RegExp(`<w:jc w:val="${alignment}"/>[\\s\\S]*<wp:inline`));
+  }
+});
+
+test("the standard Word cover keeps the logo's proportions and follows the numeric size slider", async () => {
+  const wide = await sharp({ create: { width: 400, height: 100, channels: 4, background: { r: 18, g: 104, b: 69, alpha: 1 } } }).png().toBuffer();
+  const sizes: number[][] = [];
+  for (const logoScale of [100, 50, 180]) {
+    const policy = templatePreviewPolicy("standard-pack", "environmental");
+    policy.coverComposition = undefined;
+    policy.aiCoverComposition = undefined;
+    policy.company.companyLogo = `data:image/png;base64,${wide.toString("base64")}`;
+    policy.templateBrandOverrides = { schemaVersion: 1, logoScale };
+    const document = await JSZip.loadAsync(await generateDocx(policy)).then((zip) => zip.file("word/document.xml")!.async("string"));
+    sizes.push(firstExtent(document));
+  }
+  for (const [width, height] of sizes) assert.ok(Math.abs(width / height - 4) < 0.1, `${width} x ${height} is not 4:1`);
+  assert.ok(Math.abs(sizes[1][0] / sizes[0][0] - 0.5) < 0.02, "50% is half of 100%");
+  assert.ok(sizes[2][0] > sizes[0][0], "180% is larger than 100%");
+});
+
+test("the standard Word cover draws the logo cropped to its artwork, so it starts at the title's edge", async () => {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  policy.coverComposition = undefined;
+  policy.aiCoverComposition = undefined;
+  policy.company.companyLogo = await paddedWideLogo();
+  const [width, height] = firstExtent(await JSZip.loadAsync(await generateDocx(policy)).then((zip) => zip.file("word/document.xml")!.async("string")));
+  assert.ok(Math.abs(width / height - 5) < 0.1, `${width} x ${height} is the 700 x 220 upload, not its 5:1 artwork`);
+});
+
+/** The headers that carry contents page numbers, in document order. */
+async function contentsHeaders(zip: JSZip) {
+  const document = await zip.file("word/document.xml")!.async("string");
+  const relationships = await zip.file("word/_rels/document.xml.rels")!.async("string");
+  const headers = await Promise.all([...document.matchAll(/<w:headerReference w:type="default" r:id="([^"]+)"/g)].map((match) =>
+    zip.file(`word/${relationships.match(new RegExp(`<Relationship[^>]*Id="${match[1]}"[^>]*Target="([^"]+)"`))![1]}`)!.async("string")));
+  return headers.filter((header) => header.includes("PAGEREF"));
+}
+const paragraphsOf = (xml: string) => [...xml.matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g)].map((match) => match[0]);
+const spacingOf = (paragraph: string) => ["after", "line"].map((name) => Number(paragraph.match(new RegExp(`<w:spacing[^>]*w:${name}="(\\d+)"`))![1]));
+function contentsPolicy() {
+  const policy = templatePreviewPolicy("standard-pack", "environmental");
+  policy.showTableOfContents = true;
+  policy.showAcknowledgement = true;
+  return policy;
+}
+
+// Word refreshes fields in a page header by itself, and never those in the body, so the
+// numbers live in the header of the contents page. Verified in Word 16: see contentsPageHeader.
+test("the Word contents page numbers are header fields Word refreshes without asking", async () => {
+  const policy = contentsPolicy();
+  const plain = await JSZip.loadAsync(await generateDocx(policy));
+  const ids = [...(await plain.file("word/document.xml")!.async("string")).matchAll(/<w:bookmarkStart [^>]*w:name="([^"]+)"/g)].map((match) => match[1]);
+  assert.ok(ids.includes("acknowledgement"), "the acknowledgement keeps a bookmark");
+  for (const name of ids.filter((id) => !id.startsWith("_"))) assert.match(name, /^[A-Za-z][A-Za-z0-9_]{0,39}$/, `${name} is not a name PAGEREF resolves`);
+
+  const sectionId = (bookmark: string) => bookmark.replace(/^standard_/, "standard-");
+  const anchors = Object.fromEntries(ids.map((id, index) => [sectionId(id), index + 3]));
+  const zip = await JSZip.loadAsync(await generateDocx(policy, undefined, { pages: { anchors } }));
+  const document = await zip.file("word/document.xml")!.async("string");
+  assert.doesNotMatch(document, /PAGEREF/, "Word would leave a number in the body stale");
+  const headers = await contentsHeaders(zip);
+  assert.equal(headers.length, 1);
+  const numbers = paragraphsOf(headers[0]).filter((paragraph) => paragraph.includes("PAGEREF "));
+  assert.deepEqual(numbers.map((paragraph) => paragraph.match(/PAGEREF (\w+) \\h/)![1]), ids, "one number per section and the acknowledgement, in order");
+  for (const paragraph of numbers) {
+    const target = paragraph.match(/PAGEREF (\w+) \\h/)![1];
+    assert.match(paragraph, new RegExp(`fldCharType="separate"/></w:r><w:r>[\\s\\S]*?<w:t>${anchors[sectionId(target)]}</w:t>`), "the cached result is the Typst page");
+    // Without it Word keeps the number it had when only the first pages were laid out.
+    assert.match(paragraph, /<w:vanish\/>(?:(?!<\/w:r>)[\s\S])*NUMPAGES/, `${target} needs a hidden NUMPAGES in its own paragraph`);
+    assert.match(document, new RegExp(`w:anchor="${target}"`), "the entry still links to its section");
+  }
+  assert.doesNotMatch(document + await zip.file("word/settings.xml")!.async("string"), /updateFields|w:dirty/, "both make Word ask the reader first");
+});
+
+test("the Word contents entries and their numbers are the same height, page by page", async () => {
+  const policy = contentsPolicy();
+  const long = "Extended Supplier Engagement, Traceability, Grievance Handling and Wastewater Management Programme for All Manufacturing Sites";
+  policy.sections = [...policy.sections!, ...Array.from({ length: 16 }, (_, index) => ({
+    id: `custom-${index}`, kind: "custom" as const, title: index % 4 ? `Commitment ${index}` : long, enabled: true,
+    blocks: [{ id: `block-${index}`, type: "paragraph" as const, text: "Reviewed every year." }],
+  }))];
+  const zip = await JSZip.loadAsync(await generateDocx(policy));
+  const headers = await contentsHeaders(zip);
+  const sections = (await zip.file("word/document.xml")!.async("string")).split(/<\/w:sectPr>/).slice(1, 1 + headers.length);
+  assert.equal(headers.length, 2, "a long list continues on a second page with its own numbers");
+  let wrapped = 0;
+  headers.forEach((header, page) => {
+    const rows = paragraphsOf(sections[page]).filter((paragraph) => paragraph.includes("w:anchor="));
+    const numbers = paragraphsOf(header).filter((paragraph) => paragraph.includes("PAGEREF "));
+    assert.equal(rows.length, numbers.length);
+    rows.forEach((row, index) => {
+      const lines = 1 + (row.match(/<w:br\/>/g)?.length ?? 0);
+      if (lines > 1) wrapped++;
+      const [rowAfter, rowLine] = spacingOf(row), [numberAfter, numberLine] = spacingOf(numbers[index]);
+      assert.equal(numberLine + numberAfter, lines * rowLine + rowAfter, `row ${index} on contents page ${page + 1}`);
+    });
+    // The text starts at a fixed height (a negative margin is exact), and the numbers are placed from it.
+    const top = Number(sections[page].match(/<w:pgMar[^>]*w:top="-(\d+)"/)![1]);
+    const first = Number(header.match(/<w:framePr[^>]*w:y="(\d+)"/)![1]);
+    assert.equal(first - top, page ? 0 : 440 + 597);
+  });
+  assert.equal(wrapped, 4, "the long titles wrap where the generator decided");
+});
+
+test("without Typst page numbers the Word contents still number themselves", async () => {
+  const policy = contentsPolicy();
+  const zip = await JSZip.loadAsync(await generateDocx(policy));
+  assert.match((await contentsHeaders(zip))[0], /PAGEREF standard_preface \\h/);
+  policy.showTableOfContents = false;
+  assert.equal((await contentsHeaders(await JSZip.loadAsync(await generateDocx(policy)))).length, 0);
+});
+
+test("importing an exported policy does not read its contents page as sections", async () => {
+  const policy = contentsPolicy();
+  const { reference } = await parseDocxWithImages(await generateDocx(policy), { fileName: "policy.docx", policyType: "environmental" });
+  assert.equal(reference.sections.filter((section) => /Preface/.test(section.title)).length, 1);
+});
+
+test("an older cover keeps its text effects and page border in Word after it is opened", async () => {
+  const policy = templatePreviewPolicy("standard-pack", "ethics");
+  policy.templateBrandOverrides = { schemaVersion: 1, pageBorder: { enabled: true, widthPt: 2, insetMm: 10, scope: "all" } };
+  const ai = savedAICover(`data:image/svg+xml;base64,${svg.toString("base64")}`);
+  const own = { ...ai, sourceTemplateId: "standard-pack" };
+  const read = async (change: Partial<Policy>) => {
+    const zip = await JSZip.loadAsync(await generateDocx({ ...policy, coverComposition: undefined, aiCoverComposition: undefined, ...change }));
+    const xml = await zip.file("word/document.xml")!.async("string");
+    const boxes = [...xml.matchAll(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g)].map(([box]) => box);
+    return { boxes: boxes.length, shadows: boxes.filter((box) => box.includes('<w:shadow w:val="true"/>')).length, effects: boxes.filter((box) => /w14:(?:glow|shadow)/.test(box)).length, borders: xml.match(/<w:pgBorders[\s\S]*?<\/w:pgBorders>/g) };
+  };
+  const savedAI = await read({ activeCoverVariant: "ai", aiCoverComposition: ai });
+  assert.ok(savedAI.boxes >= 4 && savedAI.shadows === savedAI.boxes && savedAI.borders?.length);
+  assert.deepEqual(await read({ activeCoverVariant: "ai", aiCoverComposition: toAuthoredCover(policy, ai) }), savedAI);
+  const savedOwn = await read({ activeCoverVariant: "manual", coverComposition: own });
+  assert.deepEqual([savedOwn.shadows, savedOwn.effects, savedOwn.borders], [0, 0, savedAI.borders]);
+  assert.deepEqual(await read({ activeCoverVariant: "manual", coverComposition: toAuthoredCover(policy, own) }), savedOwn);
 });

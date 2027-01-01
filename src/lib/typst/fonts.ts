@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DOCUMENT_FONT_ALIASES } from "../document-fonts";
+import { entryOf } from "../plain-text";
 import { SOP_FONT_FAMILIES } from "../sop/design/templates";
 import { TYPST_FONT_FAMILIES } from "./typst-font-set";
 
@@ -37,7 +38,7 @@ export function policyFontFiles(root = process.cwd()): string[] {
  */
 export function typstFontFamily(family: string | undefined, fallback: string, root = process.cwd()): string {
   const base = (family || "").split(",")[0].trim().replace(/^['"]+|['"]+$/g, "");
-  const target = DOCUMENT_FONT_ALIASES[base] ?? base;
+  const target = entryOf(DOCUMENT_FONT_ALIASES, base) ?? base;
   if (target && existsSync(join(wordFontDir(root), `${slug(target)}-regular.ttf`))) return target;
   return fallback === family ? "Source Sans 3" : typstFontFamily(fallback, "Source Sans 3", root);
 }
@@ -71,4 +72,10 @@ export function fontLineMetrics(family: string, root = process.cwd()): FontLineM
   };
   metricsCache.set(family, metrics);
   return metrics;
+}
+
+/** Chromium sizes line boxes from the OS/2 typo metrics when a font asks for them, else from the Windows metrics. */
+export function cssLineMetrics(family: string) {
+  const metrics = fontLineMetrics(family);
+  return metrics.useTypo ? { ascent: metrics.typoAscent, descent: metrics.typoDescent } : { ascent: metrics.winAscent, descent: metrics.winDescent };
 }

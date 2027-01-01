@@ -4,16 +4,19 @@ import * as React from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { ImagePlus, PenLine, Trash2 } from "lucide-react";
 import { AICoverWorkflow } from "../ai-cover-workflow";
+import { arrivingAICover } from "../cover-editor-state";
 import { AICoverLibraryPanel } from "../ai-cover-library";
 import { getPolicyDocumentTheme } from "@/lib/document-themes";
+import { withAICover } from "@/lib/kept-ai-covers";
+import { whileThisPolicyIsOpen } from "@/lib/policycraft-client-scope";
 import { useBuilder } from "@/lib/store";
 import type { Policy } from "@/lib/types";
 import { EASE_OUT, Group, Notice, Row, Segmented, Slider } from "./controls";
 import styles from "./design-studio.module.css";
 
 export function CoverSection() {
-  const { policy, updatePolicy, setStep, requestCoverEdit } = useBuilder();
-  const active = policy.activeCoverVariant === "ai" ? "ai" : "manual";
+  const { policy, updatePolicy, requestCoverEditFromDesign } = useBuilder();
+  const active = policy.activeCoverVariant === "ai" && policy.aiCoverComposition ? "ai" : "manual";
 
   return (
     <>
@@ -23,12 +26,12 @@ export function CoverSection() {
         <Segmented
           label="Cover in use"
           value={active}
-          onChange={(activeCoverVariant) => updatePolicy(() => ({ activeCoverVariant }))}
-          options={[{ value: "manual", label: "Standard" }, { value: "ai", label: "AI cover", disabled: !policy.aiCoverComposition }]}
+          onChange={(activeCoverVariant) => updatePolicy(() => ({ activeCoverVariant, coverChosen: true }))}
+          options={[{ value: "manual", label: policy.coverComposition ? "Your cover" : "Standard" }, { value: "ai", label: "AI cover", disabled: !policy.aiCoverComposition }]}
         />
         <button
           type="button"
-          onClick={() => { requestCoverEdit(active, active === "ai" ? policy.aiCoverComposition : undefined); setStep("export"); }}
+          onClick={() => requestCoverEditFromDesign(active)}
           className={styles.buttonSecondaryWide}
         >
           <PenLine size={15} aria-hidden="true" /> Edit this cover
@@ -36,7 +39,11 @@ export function CoverSection() {
       </Group>
 
       <Group title="AI covers">
-        <AICoverWorkflow policy={policy} onApply={(composition) => updatePolicy(() => ({ aiCoverComposition: composition, activeCoverVariant: "ai" }))} />
+        <AICoverWorkflow policy={policy} onEdit={policy.aiCoverComposition ? () => requestCoverEditFromDesign("ai") : undefined} onApply={(composition) => updatePolicy((current) => {
+          // Asked for here, so it is shown, unless another cover was picked while it was being made.
+          const pickedAnother = current.activeCoverVariant !== policy.activeCoverVariant || current.coverComposition !== policy.coverComposition || useBuilder.getState().coverEditorRequest;
+          return pickedAnother ? arrivingAICover(useBuilder.getState(), composition) : { ...withAICover(current, composition), activeCoverVariant: "ai" };
+        })} />
         <AICoverLibraryPanel />
       </Group>
 
@@ -54,9 +61,10 @@ function FeatureImage() {
 
   const accept = async (file: File | undefined) => {
     if (!file) return;
+    const isOpen = whileThisPolicyIsOpen();
     try {
       const featureImage = await resizeFeatureImage(file);
-      updatePolicy(() => ({ featureImage }));
+      if (isOpen()) updatePolicy(() => ({ featureImage }));
       setError("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "That image could not be used.");

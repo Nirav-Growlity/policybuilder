@@ -1,94 +1,89 @@
 "use client";
 
 import * as React from "react";
+import { whileThisPolicyIsOpen } from "@/lib/policycraft-client-scope";
 import { useBuilder } from "@/lib/store";
 import { Panel, InfoBar, Badge } from "@/components/ui/panel";
 import { Field, Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Plus, RefreshCw, Target, Trash2, LockKeyhole } from "lucide-react";
+import { Plus, RefreshCw, SpellCheck, Target, Trash2, LockKeyhole } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
-import type { FocusAreaSelectionItem, Policy } from "@/lib/types";
+import { correctGrammar } from "@/lib/ai/client";
 import { getPolicyProfile } from "@/lib/constants";
 import { pickSystemFocusAreaSynonym, getSystemFocusAreaSynonyms } from "@/lib/focus-area-synonyms";
 import {
+  applyFocusAreaSpelling,
+  cleanCorrectedLabel,
+  editableFocusAreaItems,
   getFocusAreaCatalogByKey,
   getCompanyFocusAreaCatalog,
+  isFocusCatalogApplied,
+  missingAdditionalTopics,
+  newFocusAreaItem,
   normalizeSubSector,
   policyFocusAreaCatalog,
+  renameAreaContent,
+  withEditableFocusAreaItems,
   withFocusAreaCatalogSelection,
+  type FocusAreaSpellingResult,
 } from "@/lib/focus-area-catalog";
 import { AutosizeTextarea, Checkmark, StepRoot, authoring as ui } from "./authoring-ui";
 
-type PolicyDraft = ReturnType<typeof useBuilder.getState>["policy"];
-
-function editableFocusAreaItems(policy: PolicyDraft, catalogIsApplied: boolean): FocusAreaSelectionItem[] {
-  const selection = policy.focusAreaSelection;
-  if (selection?.mode === "custom" && selection.focusAreaItems) return selection.focusAreaItems;
-  if (selection?.mode === "catalog" && catalogIsApplied) {
-    return selection.focusAreaItems ?? selection.manualAreas.map((label, index) => ({
-      id: `manual-${index}`,
-      label,
-      selected: true,
-    }));
-  }
-  return policy.focusAreas.map((label, index) => ({ id: `profile-${index}`, label, selected: true }));
-}
-
-function withEditableFocusAreaItems(policy: PolicyDraft, items: FocusAreaSelectionItem[]) {
-  if (policy.focusAreaSelection?.mode === "catalog") {
-    const catalog = getFocusAreaCatalogByKey(policy.focusAreaSelection.catalogKey);
-    if (catalog) {
-      return withFocusAreaCatalogSelection(
-        catalog,
-        policy.focusAreaSelection.selectedFixedAreaIds,
-        items.filter((item) => item.selected).map((item) => item.label),
-        items,
-        policy.focusAreaSelection.fixedAreaLabelOverrides,
-      );
-    }
-  }
-  return {
-    focusAreas: items.filter((item) => item.selected).map((item) => item.label.trim()).filter(Boolean),
-    focusAreaSelection: { mode: "custom" as const, focusAreaItems: items },
+/** One area's name. It is handed over when the field is left, so a half-typed name never reaches the policy. */
+function AreaName({ label, checking, onRename, ...rest }: {
+  label: string;
+  checking: boolean;
+  onRename: (value: string) => void;
+  "aria-label": string;
+}) {
+  const [draft, setDraft] = React.useState<string | null>(null);
+  const latest = React.useRef<{ draft: string | null; onRename: (value: string) => void }>({ draft: null, onRename });
+  React.useEffect(() => { latest.current.onRename = onRename; });
+  const change = (value: string | null) => {
+    latest.current.draft = value;
+    setDraft(value);
   };
-}
+  const finish = React.useCallback(() => {
+    const value = latest.current.draft;
+    latest.current.draft = null;
+    if (value !== null) latest.current.onRename(value);
+  }, []);
+  // Leaving the step without leaving the field first keeps the edit too.
+  React.useEffect(() => finish, [finish]);
 
-function renameAreaContent(policy: Policy, previousLabel: string, nextLabel: string): Partial<Policy> {
-  const previousKey = normalizeSubSector(previousLabel);
-  const nextKey = normalizeSubSector(nextLabel);
-  if (!previousKey || previousKey === nextKey) return {};
-
-  const matchingQualitativeKeys = Object.keys(policy.qualitative).filter((area) => normalizeSubSector(area) === previousKey);
-  let qualitative = policy.qualitative;
-  if (matchingQualitativeKeys.length > 0) {
-    qualitative = { ...policy.qualitative };
-    const movedObjectives = matchingQualitativeKeys.flatMap((area) => qualitative[area] || []);
-    for (const area of matchingQualitativeKeys) delete qualitative[area];
-    qualitative[nextLabel] = [...(qualitative[nextLabel] || []), ...movedObjectives];
-  }
-
-  const quantitative = policy.quantitative.map((area) =>
-    normalizeSubSector(area.area) === previousKey ? { ...area, area: nextLabel } : area,
+  return (
+    <AutosizeTextarea
+      {...rest}
+      value={draft ?? label}
+      onChange={(event) => change(event.target.value)}
+      onBlur={() => { finish(); setDraft(null); }}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") change(null);
+        if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); }
+      }}
+      grammarCheck={false}
+      data-grammar-checking={checking ? "true" : undefined}
+      aria-busy={checking || undefined}
+      spellCheck
+      className={`${ui.inline} ${ui.itemText}`}
+    />
   );
-  return {
-    ...(matchingQualitativeKeys.length > 0 ? { qualitative } : {}),
-    ...(quantitative.some((area, index) => area !== policy.quantitative[index]) ? { quantitative } : {}),
-  };
 }
 
-function newFocusAreaItem(label: string): FocusAreaSelectionItem {
-  return {
-    id: `focus-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-    label,
-    selected: true,
-  };
-}
-
-
-export function StepFocus() {
+/** `onBusyChange` tells a screen that continues from here to wait: a name is still being checked. */
+export function StepFocus({ onBusyChange }: { onBusyChange?: (busy: boolean) => void }) {
   const { policy, updatePolicy } = useBuilder();
   const { push } = useToast();
   const [newArea, setNewArea] = React.useState("");
+  // Refs stop a second click or Enter from starting a request before the first one has rendered as busy.
+  const [checkingNewArea, setCheckingNewArea] = React.useState(false);
+  const addingRef = React.useRef(false);
+  const [checkingSpelling, setCheckingSpelling] = React.useState(false);
+  const spellingRef = React.useRef(false);
+  const [checkingAreas, setCheckingAreas] = React.useState<readonly string[]>([]);
+  const busy = checkingNewArea || checkingSpelling || checkingAreas.length > 0;
+  React.useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
 
   const selection = policy.focusAreaSelection;
   const catalog = policyFocusAreaCatalog(policy);
@@ -160,60 +155,142 @@ export function StepFocus() {
     });
   };
 
-  const add = () => {
-    const value = newArea.trim();
-    if (!value) return;
+  // Reads the draft as it is now: the spelling check runs before this, and the draft can change meanwhile.
+  const addArea = (value: string): "added" | "duplicate" => {
+    const current = useBuilder.getState().policy;
+    const currentCatalog = policyFocusAreaCatalog(current);
+    const applied = isFocusCatalogApplied(current);
+    const currentSelection = current.focusAreaSelection;
+    const currentItems = editableFocusAreaItems(current, applied);
 
-    if (catalog) {
-      const matchingFixed = catalog.areas.find((area) => normalizeSubSector(area.label) === normalizeSubSector(value));
-      const alreadyActive = policy.focusAreas.some((area) => normalizeSubSector(area) === normalizeSubSector(value));
+    if (currentCatalog) {
+      const matchingFixed = currentCatalog.areas.find((area) => normalizeSubSector(area.label) === normalizeSubSector(value));
       if (matchingFixed) {
-        if (alreadyActive) {
-          push("That focus area is already included", "info");
-        } else {
-          const selected = catalogIsApplied && selection?.mode === "catalog"
-            ? selection.selectedFixedAreaIds
-            : [];
-          const currentItems = editableFocusAreaItems(policy, catalogIsApplied);
-          updatePolicy(() => withFocusAreaCatalogSelection(
-            catalog,
-            [...selected, matchingFixed.id],
-            currentItems.filter((item) => item.selected).map((item) => item.label),
-            currentItems,
-            catalogIsApplied && selection?.mode === "catalog" ? selection.fixedAreaLabelOverrides : undefined,
-          ));
-        }
-        setNewArea("");
-        return;
+        if (current.focusAreas.some((area) => normalizeSubSector(area) === normalizeSubSector(value))) return "duplicate";
+        const selected = applied && currentSelection?.mode === "catalog" ? currentSelection.selectedFixedAreaIds : [];
+        updatePolicy(() => withFocusAreaCatalogSelection(
+          currentCatalog,
+          [...selected, matchingFixed.id],
+          currentItems.filter((item) => item.selected).map((item) => item.label),
+          currentItems,
+          applied && currentSelection?.mode === "catalog" ? currentSelection.fixedAreaLabelOverrides : undefined,
+        ));
+        return "added";
       }
     }
 
-    if (editableAreas.some((area) => normalizeSubSector(area.label) === normalizeSubSector(value))) {
-      push("That focus area is already included", "info");
-      return;
-    }
-
-    updatePolicy((p) => {
-      return withEditableFocusAreaItems(p, [...editableFocusAreaItems(p, catalogIsApplied), newFocusAreaItem(value)]);
-    });
-    setNewArea("");
+    if (currentItems.some((area) => normalizeSubSector(area.label) === normalizeSubSector(value))) return "duplicate";
+    updatePolicy((p) => withEditableFocusAreaItems(p, [...editableFocusAreaItems(p, applied), newFocusAreaItem(value)]));
+    return "added";
   };
 
-  const updateEditableArea = (id: string, value: string, previousLabel?: string) => {
-    updatePolicy((p) => {
-      const items = editableFocusAreaItems(p, catalogIsApplied).map((item) => {
-        if (item.id !== id) return item;
-        const isManualEdit = previousLabel === undefined && /^profile-\d+$/.test(item.id);
-        return {
-          ...item,
-          ...(isManualEdit ? { id: newFocusAreaItem(value).id } : {}),
-          label: value,
-        };
+  const add = async () => {
+    const value = newArea.trim();
+    if (!value || addingRef.current) return;
+    addingRef.current = true;
+    setCheckingNewArea(true);
+    const { policyType } = useBuilder.getState().policy;
+    const isOpen = whileThisPolicyIsOpen();
+    try {
+      let label = value;
+      let checked = true;
+      try {
+        label = cleanCorrectedLabel(value, await correctGrammar(value));
+      } catch {
+        checked = false;
+      }
+      // Another policy was opened, or another type chosen, while the name was checked.
+      if (!isOpen()) {
+        setNewArea("");
+        return;
+      }
+      if (useBuilder.getState().policy.policyType !== policyType) return;
+      if (addArea(label) === "duplicate") {
+        push("That focus area is already included", "info");
+        return;
+      }
+      setNewArea("");
+      if (!checked) push("Added without a spelling check", "info");
+      else if (label !== value) push("Spelling corrected", "success");
+    } finally {
+      addingRef.current = false;
+      setCheckingNewArea(false);
+    }
+  };
+
+  const checkSpelling = async () => {
+    if (spellingRef.current || addingRef.current) return;
+    const start = useBuilder.getState().policy;
+    // One area per line, so an area with a line break of its own cannot be sent.
+    const sent = editableFocusAreaItems(start, isFocusCatalogApplied(start))
+      .filter((item) => item.label.trim() && !/[\r\n]/.test(item.label))
+      .map(({ id, label }) => ({ id, label }));
+    if (sent.length === 0) return;
+    const isOpen = whileThisPolicyIsOpen();
+    spellingRef.current = true;
+    setCheckingSpelling(true);
+    try {
+      const lines = (await correctGrammar(sent.map((item) => item.label.trim()).join("\n"))).trim().split(/\r?\n/);
+      if (!isOpen()) return;
+      if (lines.length !== sent.length) {
+        push("The spelling check could not be matched to the focus areas, so none were changed.", "info");
+        return;
+      }
+      const corrected = lines.map((line, index) => cleanCorrectedLabel(sent[index].label, line));
+      // Applied to the draft as it is now, so an area edited while the check ran keeps the edit.
+      const outcome: { result?: FocusAreaSpellingResult } = {};
+      updatePolicy((p) => {
+        outcome.result = applyFocusAreaSpelling(p, sent, corrected);
+        return outcome.result.patch;
       });
-      return {
-        ...withEditableFocusAreaItems(p, items),
-        ...(previousLabel ? renameAreaContent(p, previousLabel, value) : {}),
-      };
+      const { changed = 0, skipped = 0 } = outcome.result ?? {};
+      const left = skipped ? ` ${skipped} left as they are because they were edited meanwhile or the corrected name already exists.` : "";
+      if (changed) push(`Corrected ${changed} focus area${changed === 1 ? "" : "s"}.${left}`, "success");
+      else push(skipped ? `No focus areas were changed.${left}` : "No spelling mistakes found", "info");
+    } catch {
+      push("Could not check spelling", "error");
+    } finally {
+      spellingRef.current = false;
+      setCheckingSpelling(false);
+    }
+  };
+
+  const missingTopics = missingAdditionalTopics(policy.policyType, [...policy.focusAreas, ...editableAreas.map((area) => area.label)]);
+
+  // Works on the draft as it is now, so the check still lands after moving on to another step.
+  const renameArea = async (id: string, value: string) => {
+    const apply = (next: string, previous?: string) => {
+      const current = useBuilder.getState().policy;
+      const item = editableFocusAreaItems(current, isFocusCatalogApplied(current)).find((entry) => entry.id === id);
+      if (!item || (previous !== undefined && item.label !== previous)) return undefined;
+      const result = applyFocusAreaSpelling(current, [{ id, label: item.label }], [next]);
+      if (result.changed) updatePolicy(() => result.patch);
+      return result;
+    };
+    const name = value.replace(/\s+/g, " ").trim();
+    if (!name) {
+      push("A focus area needs a name, so the earlier one was kept", "info");
+      return;
+    }
+    const renamed = apply(name);
+    if (renamed?.skipped) push("That focus area is already included", "info");
+    if (!renamed?.changed) return;
+    const isOpen = whileThisPolicyIsOpen();
+    setCheckingAreas((ids) => [...ids, id]);
+    try {
+      const corrected = cleanCorrectedLabel(name, await correctGrammar(name));
+      if (corrected !== name && isOpen() && apply(corrected, name)?.changed) push("Spelling corrected", "success");
+    } catch {
+      push("Could not check spelling", "error");
+    } finally {
+      setCheckingAreas((ids) => ids.filter((entry) => entry !== id));
+    }
+  };
+
+  const replaceEditableArea = (id: string, value: string, previousLabel: string) => {
+    updatePolicy((p) => {
+      const items = editableFocusAreaItems(p, catalogIsApplied).map((item) => item.id === id ? { ...item, label: value } : item);
+      return { ...withEditableFocusAreaItems(p, items), ...renameAreaContent(p, previousLabel, value) };
     });
   };
 
@@ -309,7 +386,19 @@ export function StepFocus() {
               <h4 id="custom-focus-areas-heading" className={ui.groupTitle}>
                 {catalog ? "Your focus areas" : "Default focus areas"}
               </h4>
-              <span className={ui.groupCount}>{selectedEditableCount} of {editableAreas.length}</span>
+              <div className="flex items-center gap-2">
+                <span className={ui.groupCount}>{selectedEditableCount} of {editableAreas.length}</span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<SpellCheck size={14} />}
+                  loading={checkingSpelling}
+                  disabled={checkingSpelling || checkingNewArea}
+                  onClick={() => { void checkSpelling(); }}
+                >
+                  Check spelling
+                </Button>
+              </div>
             </div>
             <ul className={ui.itemList}>
                 {editableAreas.map((area, i) => {
@@ -340,11 +429,11 @@ export function StepFocus() {
                         />
                         <Checkmark checked={area.selected} />
                       </label>
-                      <AutosizeTextarea
-                        value={area.label}
-                        onChange={(event: React.ChangeEvent<HTMLTextAreaElement>) => updateEditableArea(area.id, event.target.value)}
+                      <AreaName
+                        label={area.label}
+                        checking={checkingAreas.includes(area.id)}
+                        onRename={(value) => { void renameArea(area.id, value); }}
                         aria-label={`Edit focus area ${i + 1}`}
-                        className={`${ui.inline} ${ui.itemText}`}
                       />
                       <div className={ui.rowActions}>
                         {canRefresh ? (
@@ -353,7 +442,7 @@ export function StepFocus() {
                             onClick={() => refreshSynonym(
                               area.label,
                               profileDefaultLabel!,
-                              (nextLabel) => updateEditableArea(area.id, nextLabel, area.label),
+                              (nextLabel) => replaceEditableArea(area.id, nextLabel, area.label),
                             )}
                             className={ui.iconButton}
                             data-tone="brand"
@@ -380,6 +469,21 @@ export function StepFocus() {
           </section>
         ) : null}
 
+        {missingTopics.length > 0 ? (
+          <section aria-labelledby="suggested-focus-topics-heading" className="mt-6">
+            <div className={ui.groupHead}>
+              <h4 id="suggested-focus-topics-heading" className={ui.groupTitle}>Suggested topics</h4>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {missingTopics.map((topic) => (
+                <Button key={topic} variant="secondary" size="sm" icon={<Plus size={14} />} onClick={() => { addArea(topic); }}>
+                  {topic}
+                </Button>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
         <hr className={ui.divider} />
         <Field label="Add your own focus area" className="min-w-0" htmlFor="focus-area-new">
           <div className={ui.composer}>
@@ -387,17 +491,21 @@ export function StepFocus() {
             <Input
               id="focus-area-new"
               value={newArea}
+              data-grammar-checking={checkingNewArea ? "true" : undefined}
               onChange={(event) => setNewArea(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {
                   event.preventDefault();
-                  add();
+                  void add();
                 }
               }}
               placeholder="Type a focus area and press Enter…"
+              spellCheck
+              readOnly={checkingNewArea}
+              aria-busy={checkingNewArea || undefined}
               className={ui.composerInput}
             />
-            <Button variant="primary" size="sm" onClick={add} disabled={!newArea.trim()} className={ui.composerAdd}>
+            <Button variant="primary" size="sm" loading={checkingNewArea} onClick={() => { void add(); }} disabled={!newArea.trim() || checkingNewArea || checkingSpelling} className={ui.composerAdd}>
               Add
             </Button>
           </div>

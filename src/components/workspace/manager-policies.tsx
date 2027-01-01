@@ -16,6 +16,7 @@ import { usePolicyCraftWorkspace } from "@/components/workspace/workspace-shell"
 import { DelayedLoading, ListFooter, ListRegion, useProgressiveList } from "@/components/workspace/workspace-list";
 import { SelectionPill, TiltCover, useRecordMotion, WorkspaceHero, WorkspaceSheet, WS_EASE } from "@/components/workspace/workspace-motion";
 import { POLICY_PROFILES } from "@/lib/constants";
+import { canMutateOrganization } from "@/lib/policycraft-access-policy";
 import { getDraftDisplayTitles, groupDraftsByPolicyType } from "@/lib/policycraft-draft-view";
 import { policyCraftScopedUrl } from "@/lib/policycraft-scope-utils";
 import { initialPolicy } from "@/lib/store";
@@ -48,7 +49,7 @@ export function ManagerPolicies() {
   const router = useRouter();
   const search = useSearchParams();
   const { access } = usePolicyCraftWorkspace();
-  const organizations = React.useMemo(() => access.organizations.filter((item) => !item.deleted && !item.expired), [access.organizations]);
+  const organizations = React.useMemo(() => access.organizations.filter((item) => canMutateOrganization(access.actor, item)), [access]);
   const requestedOrgId = Number(search.get("orgId")) || null;
   const organization = organizations.find((item) => item.id === requestedOrgId) ?? null;
   const scoped = organization ? [organization] : organizations;
@@ -177,7 +178,7 @@ export function ManagerPolicies() {
   const scopeFor = (document: ManagerPolicy) => ({ userId: access.actor.id, role: access.actor.role, organizationId: document.organizationId, organizationName: document.organizationName });
   const newPolicy = organization
     ? <Link href={`/builder?orgId=${organization.id}`} className={styles.newPolicy}><Plus size={16} aria-hidden="true" />New policy</Link>
-    : <button type="button" disabled={!organizations.length} onClick={() => { setChosenOrgId(String(organizations[0]?.id ?? "")); setChooserOpen(true); }} className={`${styles.newPolicy} ${organizations.length ? "" : styles.newPolicyDisabled}`}><Plus size={16} aria-hidden="true" />New policy</button>;
+    : <button type="button" disabled={!organizations.length} onClick={() => { setChosenOrgId(String((organizations.find((item) => !item.expired) ?? organizations[0])?.id ?? "")); setChooserOpen(true); }} className={`${styles.newPolicy} ${organizations.length ? "" : styles.newPolicyDisabled}`}><Plus size={16} aria-hidden="true" />New policy</button>;
 
   return (
     <ApplicationSurface data-pc-workspace="manager-policies" className={styles.surface}>

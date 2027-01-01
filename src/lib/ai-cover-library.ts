@@ -1,4 +1,5 @@
 import type { CoverComposition, CoverLibraryItem, PolicyType } from "./types";
+import { coverCompositionsEqual, looksOf } from "./kept-ai-covers";
 import { policyCraftUrl, usePolicyCraftScope } from "./policycraft-client-scope";
 import type { PolicyCraftWorkspaceScope } from "./policycraft-access-types";
 
@@ -9,15 +10,11 @@ export function createAICoverName(now = new Date()): string {
   return `AI cover · ${timestamp}`;
 }
 
-export function coverCompositionsEqual(left: CoverComposition | undefined, right: CoverComposition | undefined): boolean {
-  return Boolean(left && right && JSON.stringify(left) === JSON.stringify(right));
-}
-
 export function filterAICoverLibrary(items: CoverLibraryItem[], policyType: PolicyType): CoverLibraryItem[] {
   const seen = new Set<string>();
   return items.filter((item) => {
     if (item.source !== "ai" || item.policyType !== policyType) return false;
-    const key = JSON.stringify(item.composition);
+    const key = looksOf(item.composition);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

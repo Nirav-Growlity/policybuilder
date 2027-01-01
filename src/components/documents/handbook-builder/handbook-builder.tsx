@@ -426,10 +426,10 @@ function HandbookBody({ mode, selection, saveStatus, exporting, onDownload, onAd
   const select = useHandbookBuilder((state) => state.select);
   const conflict = useHandbookBuilder((state) => state.saveStatus === "conflict");
   const { orgId, manualId, setMode, workspaceHref, openDetails } = useHandbookBuilderActions();
-  const aiCover = useAiCover({ orgId, manualId, getManual: getHandbookManual, applyCover: applyHandbookCover });
+  const title = useHandbookBuilder((state) => state.title);
+  const aiCover = useAiCover({ orgId, manualId, title, getManual: getHandbookManual, applyCover: applyHandbookCover });
   const chapter = selection.kind === "chapter" ? manual.chapters.find((item) => item.id === selection.chapterId) ?? null : null;
   const progress = handbookProgress(manual);
-  const title = useHandbookBuilder((state) => state.title);
   // The AI cover the wizard asked for is drawn once the builder is open.
   const generateCover = aiCover.generate;
   React.useEffect(() => {

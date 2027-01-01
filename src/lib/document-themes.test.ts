@@ -336,7 +336,9 @@ test("logo colors reach headings, TOC rules, and running-logo scale", () => {
 
   const markup = renderToStaticMarkup(createElement(PolicyPreview, { policy }));
   assert.match(markup, /data-logo-scale="large"/);
-  assert.match(markup, /--doc-running-logo-height:38px/);
+  // The running logo box is 46 x 12 mm at 100%; "large" is 128% of it.
+  assert.match(markup, /--doc-running-logo-height:58px/);
+  assert.match(markup, /--doc-running-logo-width:223px/);
   assert.match(markup, /--doc-ink:#000000/);
 });
 
@@ -515,4 +517,45 @@ test("every template palette keeps body text and headings readable", () => {
     // Primary accents on paper must work for large headings.
     assert.ok(contrast(colors.primary, colors.paper) >= 3, `${theme.id} primary/paper contrast`);
   }
+});
+
+function reviewSection(policy: Policy) {
+  const section = buildDocumentRenderModel(policy).sections.find((item) => item.kind === "review");
+  // Running prose is hyphenated for justified text; the soft hyphens are not part of the wording.
+  return section?.content.type === "narrative" ? section.content.text.replace(/\u00ad/g, "") : undefined;
+}
+
+test("review dates are printed from the company fields, replacing placeholder and duplicate lines", () => {
+  const policy = initialPolicy();
+  policy.reviewMechanism = "The EHS Manager reviews this policy yearly.\nLast Review Date: [To be confirmed]\n**Next Review Date:** TBC";
+  assert.equal(reviewSection(policy), "The EHS Manager reviews this policy yearly.");
+
+  policy.company.lastReviewDate = "2026-01-14";
+  policy.company.reviewDate = "2027-01-14";
+  assert.equal(reviewSection(policy), "The EHS Manager reviews this policy yearly.\nLast Review Date: 14-01-2026\nNext Review Date: 14-01-2027");
+
+  policy.reviewMechanism = "Reviewed yearly.\nLast Review Date: 01-01-2020\nNext Review Date: ____\nLast reviewed: -";
+  assert.equal(reviewSection(policy), "Reviewed yearly.\nLast Review Date: 14-01-2026\nNext Review Date: 14-01-2027");
+});
+
+test("a real review date typed into the text stays while its field is empty", () => {
+  const policy = initialPolicy();
+  policy.reviewMechanism = "Reviewed yearly.\nNext Review Date: 01-06-2027";
+  policy.company.lastReviewDate = "2026-01-14";
+  policy.company.reviewDate = "";
+  assert.equal(reviewSection(policy), "Reviewed yearly.\nNext Review Date: 01-06-2027\nLast Review Date: 14-01-2026");
+});
+
+test("the review section stays hidden when its text is empty, whatever the dates", () => {
+  const policy = initialPolicy();
+  policy.company.lastReviewDate = "2026-01-14";
+  policy.company.reviewDate = "2027-01-14";
+  policy.reviewMechanism = "";
+  assert.equal(reviewSection(policy), undefined);
+  policy.reviewMechanism = "Last Review Date: [To be confirmed]";
+  assert.equal(reviewSection(policy), "Last Review Date: 14-01-2026\nNext Review Date: 14-01-2027");
+  policy.reviewMechanism = "Reviewed yearly.";
+  policy.company.lastReviewDate = "";
+  policy.company.reviewDate = "";
+  assert.equal(reviewSection(policy), "Reviewed yearly.");
 });

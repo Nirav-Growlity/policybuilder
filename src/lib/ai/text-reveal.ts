@@ -1,5 +1,7 @@
 "use client";
 
+import { isPressing } from "./press-hold";
+
 /**
  * Paces streamed text for display. Network chunks arrive in uneven bursts;
  * the reveal releases characters at a rate that follows the backlog, so the
@@ -61,6 +63,7 @@ export function createTextReveal({ charsPerSecond = MIN_CHARS_PER_SECOND, catchU
 
   const tick = (now: number) => {
     cancel();
+    if (isPressing()) { last = now; schedule(); return; }
     const dt = Math.min(250, last ? now - last : 16);
     last = now;
     const backlog = target.length - shown;
